@@ -59,8 +59,12 @@ matchesRouter.get("/matches/:id", async (req, res) => {
       [match.id, match.cycle]
     );
     const scorecard = computeMatchScorecard(ballsRes.rows, match.current_innings);
+    const summariesRes = await pool.query(
+      `SELECT innings, highlights FROM innings_summaries WHERE match_id = $1 AND cycle = $2 ORDER BY innings ASC`,
+      [match.id, match.cycle]
+    );
 
-    res.json({ match: { ...match, scorecard } });
+    res.json({ match: { ...match, scorecard, summaries: summariesRes.rows } });
   } catch (err) {
     console.error("[matches] get error:", err);
     res.status(500).json({ error: "Internal server error" });

@@ -29,3 +29,4 @@ for (const [name, client] of [
 export async function connectRedis(): Promise<void> {
   await Promise.all([redis.connect(), redisPub.connect(), redisSub.connect()]);
 }
+

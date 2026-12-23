@@ -220,3 +220,4 @@ export async function recordBall(matchId: string, input: DeliveryInput): Promise
 
   return { ball, scorecard, overCompleted, inningsCompleted };
 }
+

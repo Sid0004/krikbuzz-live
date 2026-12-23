@@ -13,3 +13,4 @@ export const env = {
   simulatorIntervalMs: Number(process.env.SIMULATOR_INTERVAL_MS ?? 3000),
   corsOrigin: process.env.CORS_ORIGIN ?? "http://localhost:3000",
 };
+
