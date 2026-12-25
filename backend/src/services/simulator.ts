@@ -164,7 +164,7 @@ let simulatorTimer: NodeJS.Timeout | null = null;
 let isTicking = false;
 
 export function startDemoSimulator(): void {
-  if (simulatorTimer) return;
+  if (simulatorTimer || env.simulatorIntervalMs <= 0) return;
   const intervalMs = Math.max(1000, env.simulatorIntervalMs);
   console.log(`[simulator] Starting demo match loop every ${intervalMs}ms`);
 

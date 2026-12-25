@@ -5,6 +5,8 @@ import { requireAuth, signToken, type AuthRequest, type UserRole } from "../midd
 
 export const authRouter = Router();
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 interface UserRow {
   id: string;
   email: string;
@@ -19,15 +21,22 @@ authRouter.post("/auth/signup", async (req, res) => {
     const password = typeof req.body?.password === "string" ? req.body.password : "";
     const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
 
-    if (!emailRaw || !emailRaw.includes("@") || password.length < 6 || !name) {
-      res.status(400).json({
-        error: "Valid email, name, and password (min 6 chars) are required",
-      });
+    if (!EMAIL_RE.test(emailRaw) || emailRaw.length > 254) {
+      res.status(400).json({ error: "Please enter a valid email address" });
+      return;
+    }
+    if (name.length < 1 || name.length > 60) {
+      res.status(400).json({ error: "Name must be between 1 and 60 characters" });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: "Password must be between 6 and 128 characters" });
       return;
     }
 
     const passwordHash = await bcrypt.hash(password, 10);
 
+    // Role is always forced to 'fan' on public signup
     const result = await pool.query<UserRow>(
       `INSERT INTO users (email, password_hash, name, role)
        VALUES ($1, $2, $3, 'fan')
@@ -59,8 +68,8 @@ authRouter.post("/auth/login", async (req, res) => {
     const emailRaw = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
     const password = typeof req.body?.password === "string" ? req.body.password : "";
 
-    if (!emailRaw || !password) {
-      res.status(400).json({ error: "Email and password are required" });
+    if (!EMAIL_RE.test(emailRaw) || !password) {
+      res.status(400).json({ error: "Valid email and password are required" });
       return;
     }
 
@@ -95,6 +104,20 @@ authRouter.post("/auth/login", async (req, res) => {
   }
 });
 
-authRouter.get("/auth/me", requireAuth, (req: AuthRequest, res) => {
-  res.json({ user: req.user });
+authRouter.get("/auth/me", requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const result = await pool.query<{ id: string; email: string; name: string; role: UserRole }>(
+      `SELECT id, email, name, role FROM users WHERE id = $1`,
+      [req.user!.id]
+    );
+    const user = result.rows[0];
+    if (!user) {
+      res.status(401).json({ error: "User no longer exists" });
+      return;
+    }
+    res.json({ user });
+  } catch (err) {
+    console.error("[auth/me] error:", err);
+    res.status(500).json({ error: "Internal server error" });
+  }
 });

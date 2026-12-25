@@ -169,6 +169,7 @@ export function attachWebSocketHub(server: HttpServer): WebSocketServer {
       }
     }
   }, 30000);
+  heartbeat.unref();
 
   wss.on("close", () => {
     clearInterval(heartbeat);
