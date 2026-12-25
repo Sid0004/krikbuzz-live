@@ -52,6 +52,12 @@ export function signup(
   });
 }
 
+export function fetchMe(token: string): Promise<{ user: User }> {
+  return request("/api/auth/me", {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+}
+
 export function simulateBall(matchId: string, token: string): Promise<unknown> {
   return request(`/api/matches/${encodeURIComponent(matchId)}/simulate`, {
     method: "POST",
