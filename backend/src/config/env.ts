@@ -9,7 +9,7 @@ export const env = {
   redisUrl: process.env.REDIS_URL ?? "redis://localhost:6379",
   jwtSecret: process.env.JWT_SECRET ?? "krikbuzz-dev-jwt-secret-change-in-prod",
   geminiApiKey: process.env.GEMINI_API_KEY ?? "",
-  geminiModel: process.env.GEMINI_MODEL ?? "gemini-2.5-flash",
+  geminiModel: process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite",
   simulatorIntervalMs: Number(process.env.SIMULATOR_INTERVAL_MS ?? 3000),
   corsOrigin: process.env.CORS_ORIGIN ?? "http://localhost:3000",
 };

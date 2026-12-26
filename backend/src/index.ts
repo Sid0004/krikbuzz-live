@@ -16,8 +16,15 @@ import { generateBallCommentary, generateInningsSummary } from "./services/ai.js
 
 export function createApp() {
   const app = express();
+  app.disable("x-powered-by");
+  app.use((_req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    next();
+  });
   app.use(cors({ origin: env.corsOrigin, credentials: true }));
-  app.use(express.json());
+  app.use(express.json({ limit: "32kb" }));
 
   app.use("/api", healthRouter);
   app.use("/api", authRouter);

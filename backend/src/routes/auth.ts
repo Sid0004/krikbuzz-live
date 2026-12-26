@@ -1,11 +1,23 @@
-import { Router } from "express";
+import { Router, type Request } from "express";
 import bcrypt from "bcryptjs";
 import { pool } from "../db/pool.js";
+import { redis } from "../redis/client.js";
 import { requireAuth, signToken, type AuthRequest, type UserRole } from "../middleware/auth.js";
 
 export const authRouter = Router();
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+async function checkAuthRateLimit(req: Request): Promise<boolean> {
+  if (redis.status !== "ready") return true;
+  const ip = req.ip || req.socket.remoteAddress || "unknown";
+  const key = `ratelimit:auth:${ip}`;
+  const count = await redis.incr(key);
+  if (count === 1) {
+    await redis.expire(key, 60);
+  }
+  return count <= 30;
+}
 
 interface UserRow {
   id: string;
@@ -17,6 +29,10 @@ interface UserRow {
 
 authRouter.post("/auth/signup", async (req, res) => {
   try {
+    if (!(await checkAuthRateLimit(req))) {
+      res.status(429).json({ error: "Too many auth attempts, please try again shortly" });
+      return;
+    }
     const emailRaw = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
     const password = typeof req.body?.password === "string" ? req.body.password : "";
     const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
@@ -65,6 +81,10 @@ authRouter.post("/auth/signup", async (req, res) => {
 
 authRouter.post("/auth/login", async (req, res) => {
   try {
+    if (!(await checkAuthRateLimit(req))) {
+      res.status(429).json({ error: "Too many auth attempts, please try again shortly" });
+      return;
+    }
     const emailRaw = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
     const password = typeof req.body?.password === "string" ? req.body.password : "";
 
