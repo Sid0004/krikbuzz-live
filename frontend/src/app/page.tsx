@@ -359,6 +359,9 @@ export default function Home() {
       cycleRef.current = demo.cycle ?? 1;
       setScorecard(demo.scorecard);
       setScorecardInningsIdx(Math.max(0, (demo.scorecard.innings?.length ?? 1) - 1));
+      if (demo.summaries && demo.summaries.length > 0) {
+        setInningsSummary(demo.summaries[demo.summaries.length - 1]!);
+      }
       let fullBalls = demo.scorecard.recentBalls ?? [];
       try {
         const allRes = await fetchBallsSince(demo.id, 0);
@@ -451,6 +454,16 @@ export default function Home() {
             setInningsSummary(null);
             setPredFeedback(null);
             setBalls([b]);
+            if (msg.scorecard) {
+              localStorage.setItem(
+                "kb_offline_snapshot",
+                JSON.stringify({
+                  match: matchRef.current,
+                  scorecard: msg.scorecard,
+                  balls: [b],
+                })
+              );
+            }
             if (tokenRef.current) {
               void fetchMyPredictions("demo", tokenRef.current)
                 .then((res) => setMyPredictions(res.predictions))
@@ -766,20 +779,28 @@ export default function Home() {
   const inn2 = scorecard?.innings?.[1];
   const currentInningsNum = current?.innings ?? 1;
   const currentLegalBalls = current?.legalBalls ?? 0;
-  const currentOverStarted = Math.floor(currentLegalBalls / 6) + 1;
+  const hasAnyBallInCurrentInnings = balls.some((b) => b.innings === currentInningsNum);
+  const completedOversInCurrent = Math.floor(currentLegalBalls / 6);
+  const nextOverCandidate = completedOversInCurrent + 1;
+  const nextOverStarted =
+    nextOverCandidate <= totalOvers &&
+    balls.some((b) => b.innings === currentInningsNum && b.over_num === nextOverCandidate);
 
-  // Determine next predictable (innings, over)
+  // Determine next predictable (innings, over) matching backend over-start lock
   let predictInnings = currentInningsNum;
   let predictOver = 1;
   let canPredict = true;
   if (match?.status === "completed") {
     canPredict = false;
-  } else if (currentLegalBalls === 0 && (currentInningsNum === 1 || (inn2?.runs ?? 0) === 0)) {
+  } else if (!hasAnyBallInCurrentInnings) {
     predictInnings = currentInningsNum;
     predictOver = 1;
-  } else if (currentOverStarted < totalOvers) {
+  } else if (currentLegalBalls > 0 && currentLegalBalls % 6 === 0 && !nextOverStarted && nextOverCandidate <= totalOvers) {
     predictInnings = currentInningsNum;
-    predictOver = currentOverStarted + 1;
+    predictOver = nextOverCandidate;
+  } else if (nextOverCandidate < totalOvers) {
+    predictInnings = currentInningsNum;
+    predictOver = nextOverCandidate + 1;
   } else if (currentInningsNum === 1) {
     predictInnings = 2;
     predictOver = 1;
@@ -1311,7 +1332,12 @@ export default function Home() {
         )}
 
         {/* Scoreboard Card */}
-        <section aria-live="polite" className={`relative overflow-hidden ${cardCls}`}>
+        <section className={`relative overflow-hidden ${cardCls}`}>
+          <p className="sr-only" aria-live="polite">
+            {loading
+              ? "Loading match scoreboard"
+              : `${battingTeam} ${current?.runs ?? 0} for ${current?.wickets ?? 0} in ${current?.overs ?? "0.0"} overs`}
+          </p>
           {/* Preloaded Dropmotion WebM Moment Overlays (bottom blank strap cropped, 0px layout shift) */}
           <div
             aria-hidden="true"

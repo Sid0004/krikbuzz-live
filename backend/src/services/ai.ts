@@ -59,7 +59,8 @@ function hasProfanity(text: string): boolean {
   const normalized = normalizeForModeration(text);
   const collapsed = normalized.replace(/(?<=\b[a-z])\s+(?=[a-z]\b)/g, "");
   return BLOCKED_TERMS.some((term) => {
-    const regex = new RegExp(`\\b${term.replace(/\s+/g, "\\s+")}\\b`, "i");
+    const suffix = term.includes(" ") || term.length <= 3 ? "" : "(?:s|es|ed|ing|er|ers|head|heads)?";
+    const regex = new RegExp(`\\b${term.replace(/\s+/g, "\\s+")}${suffix}\\b`, "i");
     return regex.test(normalized) || regex.test(collapsed);
   });
 }
@@ -298,6 +299,15 @@ function deterministicAskFallback(question: string, snapshot: ReturnType<typeof 
     const parts = b.name.toLowerCase().split(" ");
     return parts.some((p) => p.length > 3 && q.includes(p)) || q.includes(b.name.toLowerCase());
   });
+  if (matchedBatter && (q.includes("who got") || q.includes("dismissed") || q.includes("how did"))) {
+    const fow = snapshot.fallOfWickets.find((w) => w.batsman === matchedBatter.name);
+    if (fow) {
+      return `${fow.batsman} was ${fow.wicketType} off ${fow.bowler} in Innings ${fow.innings} (${fow.over} ov) at ${fow.scoreAtFall}.`;
+    }
+    if (!matchedBatter.out) {
+      return `${matchedBatter.name} is not out on ${matchedBatter.runs} (${matchedBatter.balls} balls).`;
+    }
+  }
   if (matchedBatter && /(run|score|ball|sr|strike|four|six|out|dismiss)/i.test(q)) {
     const status = matchedBatter.out ? `out (${matchedBatter.wicketType ?? "dismissed"})` : "not out";
     return `${matchedBatter.name} (${status}): ${matchedBatter.runs} runs off ${matchedBatter.balls} balls (${matchedBatter.fours}x4, ${matchedBatter.sixes}x6, SR ${matchedBatter.strikeRate}).`;
@@ -309,6 +319,23 @@ function deterministicAskFallback(question: string, snapshot: ReturnType<typeof 
   });
   if (matchedBowler && /(bowl|over|wicket|econ|conced)/i.test(q)) {
     return `${matchedBowler.name}: ${matchedBowler.overs} overs, ${matchedBowler.wickets} wicket(s) for ${matchedBowler.runsConceded} runs (Econ ${matchedBowler.economy}).`;
+  }
+
+  if (q.includes("last ball") || q.includes("previous ball") || q.includes("recent ball")) {
+    const lb = snapshot.lastBall;
+    if (!lb) return "No deliveries have been bowled yet.";
+    return `Last ball (${lb.over}, Inn ${lb.innings}): ${lb.bowler} to ${lb.batsman} — ${lb.is_wicket ? `WICKET (${lb.wicket_type ?? "out"})` : `${lb.runs_batter + lb.runs_extras} run(s)`}${lb.commentary ? `. ${lb.commentary}` : "."}`;
+  }
+  if (q.includes("extra") || q.includes("wide") || q.includes("no ball") || q.includes("no-ball")) {
+    const curEx = snapshot.extrasByInnings.find((e) => e.innings === current.innings);
+    if (!curEx) return "No extras recorded in the current innings yet.";
+    return `Innings ${current.innings} extras: ${curEx.totalExtras} total (${curEx.wides} wd, ${curEx.noBalls} nb, ${curEx.byes} b, ${curEx.legByes} lb).`;
+  }
+  if (q.includes("fall of wicket") || q.includes("wickets fell")) {
+    if (snapshot.fallOfWickets.length === 0) return "No wickets have fallen yet.";
+    return snapshot.fallOfWickets
+      .map((w) => `Inn ${w.innings} ${w.scoreAtFall} (${w.batsman}, ${w.over} ov)`)
+      .join("; ");
   }
 
   if (q.includes("top scorer") || q.includes("most runs") || q.includes("highest scorer")) {
@@ -351,6 +378,18 @@ function buildSnapshot(
 ) {
   const scorecard = computeMatchScorecard(balls, match.current_innings);
   const overMap = new Map<string, { innings: number; over: number; runs: number; wickets: number; legalBalls: number }>();
+  const extrasMap = new Map<number, { innings: number; wides: number; noBalls: number; byes: number; legByes: number; totalExtras: number }>();
+  const fallOfWickets: Array<{
+    innings: number;
+    wicketNum: number;
+    batsman: string;
+    wicketType: string;
+    bowler: string;
+    over: string;
+    scoreAtFall: string;
+  }> = [];
+  const innTotals = new Map<number, { runs: number; wickets: number }>();
+
   for (const b of balls) {
     const key = `${b.innings}-${b.over_num}`;
     const entry = overMap.get(key) ?? {
@@ -364,7 +403,56 @@ function buildSnapshot(
     if (b.is_wicket) entry.wickets += 1;
     if (b.is_legal) entry.legalBalls += 1;
     overMap.set(key, entry);
+
+    const ex = extrasMap.get(b.innings) ?? {
+      innings: b.innings,
+      wides: 0,
+      noBalls: 0,
+      byes: 0,
+      legByes: 0,
+      totalExtras: 0,
+    };
+    if (b.runs_extras > 0) {
+      ex.totalExtras += b.runs_extras;
+      if (b.extra_type === "wide") ex.wides += b.runs_extras;
+      else if (b.extra_type === "no_ball") ex.noBalls += b.runs_extras;
+      else if (b.extra_type === "bye") ex.byes += b.runs_extras;
+      else if (b.extra_type === "leg_bye") ex.legByes += b.runs_extras;
+    }
+    extrasMap.set(b.innings, ex);
+
+    const tot = innTotals.get(b.innings) ?? { runs: 0, wickets: 0 };
+    tot.runs += b.runs_batter + b.runs_extras;
+    if (b.is_wicket) {
+      tot.wickets += 1;
+      fallOfWickets.push({
+        innings: b.innings,
+        wicketNum: tot.wickets,
+        batsman: b.batsman,
+        wicketType: b.wicket_type ?? "out",
+        bowler: b.bowler,
+        over: `${b.over_num - 1}.${b.ball_in_over}`,
+        scoreAtFall: `${tot.runs}/${tot.wickets}`,
+      });
+    }
+    innTotals.set(b.innings, tot);
   }
+
+  const latest = balls[balls.length - 1];
+  const lastBall = latest
+    ? {
+        innings: latest.innings,
+        over: `${latest.over_num - 1}.${latest.ball_in_over}`,
+        batsman: latest.batsman,
+        bowler: latest.bowler,
+        runs_batter: latest.runs_batter,
+        runs_extras: latest.runs_extras,
+        extra_type: latest.extra_type,
+        is_wicket: latest.is_wicket,
+        wicket_type: latest.wicket_type,
+        commentary: latest.commentary,
+      }
+    : null;
 
   return {
     match: {
@@ -379,6 +467,9 @@ function buildSnapshot(
     currentInnings: scorecard.current,
     innings: scorecard.innings,
     overByOver: Array.from(overMap.values()),
+    fallOfWickets,
+    extrasByInnings: Array.from(extrasMap.values()),
+    lastBall,
     striker: scorecard.striker,
     nonStriker: scorecard.nonStriker,
     currentBowler: scorecard.currentBowler,

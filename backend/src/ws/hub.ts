@@ -26,11 +26,25 @@ const redisSubPromises = new Map<string, Promise<void>>();
 const localBusHandlers = new Map<string, (raw: string) => void>();
 let redisListenersRegistered = false;
 
+interface ParsedEventMeta {
+  type?: string;
+  seq?: number;
+}
+
+function parseEventMeta(rawMessage: string): ParsedEventMeta | null {
+  try {
+    return JSON.parse(rawMessage) as ParsedEventMeta;
+  } catch {
+    return null;
+  }
+}
+
 function broadcastRaw(matchId: string, rawMessage: string) {
   const clients = matchClients.get(matchId);
-  if (!clients) return;
+  if (!clients || clients.size === 0) return;
+  const meta = parseEventMeta(rawMessage);
   for (const c of clients) {
-    dispatchToClient(c, rawMessage);
+    dispatchToClient(c, rawMessage, meta);
   }
 }
 
@@ -63,7 +77,11 @@ function removeClient(client: ClientState) {
   }
 }
 
-function dispatchToClient(client: ClientState, rawMessage: string) {
+function dispatchToClient(
+  client: ClientState,
+  rawMessage: string,
+  meta?: ParsedEventMeta | null
+) {
   if (client.ws.readyState !== WebSocket.OPEN) return;
 
   if (client.isReplaying) {
@@ -73,16 +91,12 @@ function dispatchToClient(client: ClientState, rawMessage: string) {
     return;
   }
 
-  try {
-    const parsed = JSON.parse(rawMessage) as { type?: string; seq?: number };
-    if (parsed.type === "ball" && typeof parsed.seq === "number") {
-      if (parsed.seq <= client.lastSentSeq) return;
-      client.lastSentSeq = parsed.seq;
-    }
-    client.ws.send(rawMessage);
-  } catch {
-    client.ws.send(rawMessage);
+  const parsed = meta === undefined ? parseEventMeta(rawMessage) : meta;
+  if (parsed && parsed.type === "ball" && typeof parsed.seq === "number") {
+    if (parsed.seq <= client.lastSentSeq) return;
+    client.lastSentSeq = parsed.seq;
   }
+  client.ws.send(rawMessage);
 }
 
 async function ensureChannelSubscribed(matchId: string): Promise<void> {
@@ -160,16 +174,23 @@ export function attachWebSocketHub(server: HttpServer): WebSocketServer {
       else ipConnectionCounts.set(clientIp, cur - 1);
     };
 
-    const url = new URL(req.url ?? "/ws", `http://${req.headers.host ?? "localhost"}`);
-    const matchId = url.searchParams.get("matchId") ?? "demo";
+    let matchId = "demo";
+    let since = 0;
+    try {
+      const url = new URL(req.url ?? "/ws", "http://localhost");
+      matchId = url.searchParams.get("matchId") ?? "demo";
+      const sinceParam = Number(url.searchParams.get("since") ?? "0");
+      since = Number.isFinite(sinceParam) && sinceParam >= 0 ? Math.floor(sinceParam) : 0;
+    } catch {
+      releaseIp();
+      ws.close(1008, "Invalid WebSocket URL");
+      return;
+    }
     if (!MATCH_ID_RE.test(matchId)) {
       releaseIp();
       ws.close(1008, "Invalid matchId");
       return;
     }
-
-    const sinceParam = Number(url.searchParams.get("since") ?? "0");
-    const since = Number.isFinite(sinceParam) && sinceParam >= 0 ? Math.floor(sinceParam) : 0;
 
     const client: ClientState = {
       ws,
@@ -201,8 +222,12 @@ export function attachWebSocketHub(server: HttpServer): WebSocketServer {
     addClient(client);
 
     try {
-      const matchCheck = await pool.query(`SELECT id FROM matches WHERE id = $1`, [matchId]);
-      if (matchCheck.rowCount === 0) {
+      const matchCheck = await pool.query<{ id: string; cycle: number }>(
+        `SELECT id, cycle FROM matches WHERE id = $1`,
+        [matchId]
+      );
+      const matchRow = matchCheck.rows[0];
+      if (!matchRow) {
         removeClient(client);
         if (ws.readyState === WebSocket.OPEN) {
           ws.close(1008, "Match not found");
@@ -214,8 +239,8 @@ export function attachWebSocketHub(server: HttpServer): WebSocketServer {
 
       // Replay missed balls in strict seq order before flushing live buffer
       const missedRes = await pool.query<BallRecord>(
-        `SELECT * FROM balls WHERE match_id = $1 AND seq > $2 ORDER BY seq ASC`,
-        [matchId, since]
+        `SELECT * FROM balls WHERE match_id = $1 AND cycle = $2 AND seq > $3 ORDER BY seq ASC`,
+        [matchId, matchRow.cycle, since]
       );
 
       for (const b of missedRes.rows) {
@@ -224,6 +249,7 @@ export function attachWebSocketHub(server: HttpServer): WebSocketServer {
           type: "ball",
           seq: b.seq,
           matchId,
+          cycle: b.cycle ?? matchRow.cycle,
           ball: b,
         });
         ws.send(payload);

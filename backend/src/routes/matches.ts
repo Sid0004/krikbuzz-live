@@ -48,8 +48,12 @@ matchesRouter.get("/matches", async (_req, res) => {
           `SELECT * FROM balls WHERE match_id = $1 AND cycle = $2 ORDER BY seq ASC`,
           [m.id, m.cycle]
         );
+        const summariesRes = await pool.query(
+          `SELECT innings, highlights FROM innings_summaries WHERE match_id = $1 AND cycle = $2 ORDER BY innings ASC`,
+          [m.id, m.cycle]
+        );
         const scorecard = computeMatchScorecard(ballsRes.rows, m.current_innings);
-        return { ...m, scorecard };
+        return { ...m, scorecard, summaries: summariesRes.rows };
       })
     );
 
@@ -101,15 +105,19 @@ matchesRouter.get("/matches/:id/balls", async (req, res) => {
     const sinceRaw = typeof req.query.since === "string" ? Number(req.query.since) : 0;
     const since = Number.isFinite(sinceRaw) && sinceRaw >= 0 ? Math.floor(sinceRaw) : 0;
 
-    const matchCheck = await pool.query(`SELECT id FROM matches WHERE id = $1`, [id]);
-    if (matchCheck.rowCount === 0) {
+    const matchCheck = await pool.query<{ id: string; cycle: number }>(
+      `SELECT id, cycle FROM matches WHERE id = $1`,
+      [id]
+    );
+    const match = matchCheck.rows[0];
+    if (!match) {
       res.status(404).json({ error: "Match not found" });
       return;
     }
 
     const ballsRes = await pool.query<BallRecord>(
-      `SELECT * FROM balls WHERE match_id = $1 AND seq > $2 ORDER BY seq ASC`,
-      [id, since]
+      `SELECT * FROM balls WHERE match_id = $1 AND cycle = $2 AND seq > $3 ORDER BY seq ASC`,
+      [id, match.cycle, since]
     );
 
     res.json({ balls: ballsRes.rows });

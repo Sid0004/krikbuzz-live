@@ -78,6 +78,7 @@ export interface MatchSummary {
   next_seq: number;
   cycle: number;
   scorecard: MatchScorecard;
+  summaries?: InningsSummaryItem[];
 }
 
 export type PredictionBucket = "0-5" | "6-10" | "11+";
