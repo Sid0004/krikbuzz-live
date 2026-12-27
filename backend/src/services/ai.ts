@@ -346,17 +346,44 @@ function deterministicAskFallback(question: string, snapshot: ReturnType<typeof 
   if (q.includes("wicket") && (q.includes("most") || q.includes("top") || q.includes("best") || q.includes("leading"))) {
     const topB = [...allBowlers].sort((a, b) => b.wickets - a.wickets || a.runsConceded - b.runsConceded)[0];
     if (!topB) return "No bowling stats are recorded yet in this match.";
+    if (topB.wickets === 0) {
+      return `No wickets have fallen yet (${topB.name} has 0/${topB.runsConceded} in ${topB.overs} overs).`;
+    }
     return `${topB.name} leads the bowling with ${topB.wickets} wicket(s) for ${topB.runsConceded} runs in ${topB.overs} overs.`;
+  }
+  if (q.includes("playing") || q.includes("crease") || q.includes("which team") || q.includes("teams")) {
+    const s = current.batters.find((b) => b.name === snapshot.striker);
+    const ns = current.batters.find((b) => b.name === snapshot.nonStriker);
+    if (s || snapshot.currentBowler) {
+      const batText = s
+        ? `${s.name}* ${s.runs}(${s.balls})${ns ? ` & ${ns.name} ${ns.runs}(${ns.balls})` : ""}`
+        : "waiting";
+      return `${snapshot.match.title} — Inn ${current.innings}: ${current.runs}/${current.wickets} (${current.overs} ov). Batting: ${batText}; Bowling: ${snapshot.currentBowler ?? "waiting"}.`;
+    }
+    return `${snapshot.match.title} (${snapshot.match.team_a} vs ${snapshot.match.team_b}) — no balls bowled yet in the current cycle.`;
   }
   if (q.includes("bowler") || q.includes("bowling")) {
     const bowl = current.bowlers.find((b) => b.name === snapshot.currentBowler);
     if (!bowl) return "No bowler stats are recorded yet in this innings.";
     return `${bowl.name} is currently bowling: ${bowl.overs} overs, ${bowl.wickets}/${bowl.runsConceded} (Econ ${bowl.economy}).`;
   }
-  if (q.includes("striker") || q.includes("current bat") || q.includes("batsman") || q.includes("batter")) {
+  if (q.includes("striker") || q.includes("current bat") || q.includes("batting") || q.includes("batsman") || q.includes("batter")) {
     const striker = current.batters.find((b) => b.name === snapshot.striker);
+    const nonStriker = current.batters.find((b) => b.name === snapshot.nonStriker);
     if (!striker) return "No current batter stats are recorded yet in this innings.";
-    return `${striker.name} (striker) has ${striker.runs} runs off ${striker.balls} balls (SR ${striker.strikeRate}, ${striker.fours}x4, ${striker.sixes}x6).`;
+    const partnerNote = nonStriker
+      ? `; Non-striker: ${nonStriker.name} ${nonStriker.runs}(${nonStriker.balls})`
+      : "";
+    return `${striker.name} (striker) has ${striker.runs} runs off ${striker.balls} balls (SR ${striker.strikeRate}, ${striker.fours}x4, ${striker.sixes}x6)${partnerNote}.`;
+  }
+  if (q.includes("target") || q.includes("need") || q.includes("chase")) {
+    const inn1 = snapshot.innings.find((i) => i.innings === 1);
+    if (current.innings === 2 && inn1) {
+      const target = inn1.runs + 1;
+      const needed = Math.max(0, target - current.runs);
+      return `${snapshot.match.team_b} is chasing ${target} (${snapshot.match.team_a} made ${inn1.runs}/${inn1.wickets}) and currently needs ${needed} more run(s).`;
+    }
+    return `Innings 1 is still underway (${current.runs}/${current.wickets} in ${current.overs} overs); target will be set after Innings 1 ends.`;
   }
   if (q.includes("six") || q.includes("four") || q.includes("boundar")) {
     const sixes = allBatters.reduce((sum, b) => sum + b.sixes, 0);
