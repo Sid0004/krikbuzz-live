@@ -27,12 +27,13 @@ const LAN_ORIGIN_RE =
 
 export function isAllowedCorsOrigin(origin: string | undefined): boolean {
   if (!origin) return true;
+  const normalizedOrigin = origin.trim().replace(/\/+$/, "");
   const configured = env.corsOrigin
     .split(",")
-    .map((o) => o.trim())
+    .map((o) => o.trim().replace(/\/+$/, ""))
     .filter(Boolean);
-  if (configured.includes(origin)) return true;
-  if (process.env.NODE_ENV !== "production" && LAN_ORIGIN_RE.test(origin)) {
+  if (configured.includes(normalizedOrigin)) return true;
+  if (process.env.NODE_ENV !== "production" && LAN_ORIGIN_RE.test(normalizedOrigin)) {
     return true;
   }
   return false;

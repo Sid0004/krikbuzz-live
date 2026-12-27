@@ -25,23 +25,42 @@ export async function runMigrations(): Promise<void> {
        ON CONFLICT (id) DO NOTHING`
     );
 
-    const adminPassword = process.env.ADMIN_SEED_PASSWORD ?? "admin123";
-    const adminHash = await bcrypt.hash(adminPassword, 10);
-    await client.query(
-      `INSERT INTO users (email, password_hash, name, role)
-       VALUES ('admin@krikbuzz.live', $1, 'Match Admin', 'admin')
-       ON CONFLICT (email) DO NOTHING`,
-      [adminHash]
-    );
+    const adminEmail = (process.env.ADMIN_SEED_EMAIL ?? "admin@krikbuzz.live").trim().toLowerCase();
+    const explicitAdminPass = process.env.ADMIN_SEED_PASSWORD;
 
-    const fanPassword = process.env.FAN_SEED_PASSWORD ?? "fan123";
-    const fanHash = await bcrypt.hash(fanPassword, 10);
-    await client.query(
-      `INSERT INTO users (email, password_hash, name, role)
-       VALUES ('fan@krikbuzz.live', $1, 'Demo Fan', 'fan')
-       ON CONFLICT (email) DO NOTHING`,
-      [fanHash]
-    );
+    if (explicitAdminPass && explicitAdminPass.length >= 6) {
+      const adminHash = await bcrypt.hash(explicitAdminPass, 10);
+      await client.query(
+        `INSERT INTO users (email, password_hash, name, role)
+         VALUES ($1, $2, 'Match Admin', 'admin')
+         ON CONFLICT (email) DO UPDATE
+           SET password_hash = EXCLUDED.password_hash, role = 'admin'`,
+        [adminEmail, adminHash]
+      );
+    } else if (process.env.NODE_ENV !== "production") {
+      const adminHash = await bcrypt.hash("admin123", 10);
+      await client.query(
+        `INSERT INTO users (email, password_hash, name, role)
+         VALUES ($1, $2, 'Match Admin', 'admin')
+         ON CONFLICT (email) DO NOTHING`,
+        [adminEmail, adminHash]
+      );
+    } else {
+      console.warn(
+        "[db] ADMIN_SEED_PASSWORD not set in production; set ADMIN_SEED_PASSWORD (>= 6 chars) to provision/rotate admin login."
+      );
+    }
+
+    if (process.env.NODE_ENV !== "production") {
+      const fanPassword = process.env.FAN_SEED_PASSWORD ?? "fan123";
+      const fanHash = await bcrypt.hash(fanPassword, 10);
+      await client.query(
+        `INSERT INTO users (email, password_hash, name, role)
+         VALUES ('fan@krikbuzz.live', $1, 'Demo Fan', 'fan')
+         ON CONFLICT (email) DO NOTHING`,
+        [fanHash]
+      );
+    }
   } finally {
     await client.query("SELECT pg_advisory_unlock($1)", [MIGRATION_LOCK_KEY]).catch(() => {});
     client.release();

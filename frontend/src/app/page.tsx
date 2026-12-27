@@ -3,6 +3,8 @@
 import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MatchAnalytics } from "@/components/MatchAnalytics";
+import { useTheme } from "@/components/ThemeProvider";
+import { AnimatedThemeToggler } from "@/components/ui/animated-theme-toggler";
 import {
   askMatch,
   controlSimulator,
@@ -79,6 +81,9 @@ export default function Home() {
   const [audioCommentary, setAudioCommentary] = useState(false);
   const audioCommentaryRef = useRef(false);
   audioCommentaryRef.current = audioCommentary;
+  const speechBusyRef = useRef(false);
+  const pendingSpeechRef = useRef<string | null>(null);
+  const speechSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Auth state
   const [user, setUser] = useState<User | null>(null);
@@ -127,8 +132,7 @@ export default function Home() {
   const [alertsEnabled, setAlertsEnabled] = useState(false);
   const alertsEnabledRef = useRef(false);
   alertsEnabledRef.current = alertsEnabled;
-  const [theme, setTheme] = useState<"light" | "dark">("light");
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const { theme } = useTheme();
 
   // Innings Summary (G2) & Broadcast Event Flash
   const [inningsSummary, setInningsSummary] = useState<InningsSummaryItem | null>(null);
@@ -157,10 +161,6 @@ export default function Home() {
   const unmountedRef = useRef(false);
 
   useEffect(() => {
-    const savedTheme = localStorage.getItem("kb_theme");
-    if (savedTheme === "dark" || savedTheme === "light") {
-      setTheme(savedTheme);
-    }
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }
@@ -256,7 +256,75 @@ export default function Home() {
     }
   }, [balls.length]);
 
+  const speakCommentary = useCallback((rawText: string) => {
+    if (
+      !audioCommentaryRef.current ||
+      typeof window === "undefined" ||
+      !("speechSynthesis" in window)
+    ) {
+      return;
+    }
+    const cleaned = rawText
+      .replace(/(\d+)\s*\/\s*(\d+)/g, "$1 for $2")
+      .replace(/\bov\b\.?/gi, "overs")
+      .replace(/\bCRR\b/g, "run rate")
+      .replace(/\bRRR\b/g, "required rate")
+      .replace(/[*_`#]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleaned) return;
+    let spoken = cleaned;
+    if (spoken.length > 105) {
+      const firstSentence = spoken.split(/(?<=[.!?])\s+/)[0];
+      if (firstSentence && firstSentence.length <= 115) {
+        spoken = firstSentence;
+      } else {
+        const cut = spoken.slice(0, 100);
+        const lastSpace = cut.lastIndexOf(" ");
+        spoken = lastSpace > 40 ? cut.slice(0, lastSpace) : cut;
+      }
+    }
+
+    if (speechBusyRef.current || window.speechSynthesis.speaking) {
+      pendingSpeechRef.current = spoken;
+      return;
+    }
+
+    speechBusyRef.current = true;
+    if (speechSafetyTimerRef.current) clearTimeout(speechSafetyTimerRef.current);
+
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (speechSafetyTimerRef.current) {
+        clearTimeout(speechSafetyTimerRef.current);
+        speechSafetyTimerRef.current = null;
+      }
+      speechBusyRef.current = false;
+      if (!audioCommentaryRef.current) {
+        pendingSpeechRef.current = null;
+        return;
+      }
+      const queued = pendingSpeechRef.current;
+      if (queued) {
+        pendingSpeechRef.current = null;
+        speakCommentaryRef.current(queued);
+      }
+    };
+
+    speechSafetyTimerRef.current = setTimeout(finish, 6500);
+    const utter = new SpeechSynthesisUtterance(spoken);
+    utter.rate = 1.15;
+    utter.onend = finish;
+    utter.onerror = finish;
+    window.speechSynthesis.speak(utter);
+  }, []);
+  const speakCommentaryRef = useRef(speakCommentary);
+  speakCommentaryRef.current = speakCommentary;
+
   function openAuthDrawer(mode: "login" | "signup" = "login") {
+    setAuthError(null);
     setAuthMode(mode);
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
@@ -530,12 +598,7 @@ export default function Home() {
           setBalls((prev) =>
             prev.map((b) => (b.seq === msg.seq ? { ...b, commentary: msg.commentary! } : b))
           );
-          if (audioCommentaryRef.current && typeof window !== "undefined" && "speechSynthesis" in window) {
-            window.speechSynthesis.cancel();
-            const utter = new SpeechSynthesisUtterance(msg.commentary);
-            utter.rate = 1.05;
-            window.speechSynthesis.speak(utter);
-          }
+          speakCommentaryRef.current(msg.commentary);
         } else if (msg.type === "leaderboard" && msg.leaderboard) {
           setLeaderboard(msg.leaderboard);
           if (tokenRef.current) {
@@ -614,6 +677,7 @@ export default function Home() {
       window.removeEventListener("offline", onOffline);
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+      if (speechSafetyTimerRef.current) clearTimeout(speechSafetyTimerRef.current);
       wsRef.current?.close();
     };
   }, [loadInitialMatch, connectWs]);
@@ -648,23 +712,6 @@ export default function Home() {
       setName("");
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : "Auth failed");
-    } finally {
-      setAuthSubmitting(false);
-    }
-  }
-
-  async function quickLogin(presetEmail: string, presetPassword: string) {
-    setAuthError(null);
-    setAuthSubmitting(true);
-    try {
-      const res = await login(presetEmail, presetPassword);
-      setToken(res.token);
-      setUser(res.user);
-      localStorage.setItem("kb_token", res.token);
-      localStorage.setItem("kb_user", JSON.stringify(res.user));
-      setAuthMode(null);
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : "Quick login failed");
     } finally {
       setAuthSubmitting(false);
     }
@@ -832,14 +879,6 @@ export default function Home() {
     }
   }
 
-  function toggleTheme() {
-    setTheme((prev) => {
-      const next = prev === "light" ? "dark" : "light";
-      localStorage.setItem("kb_theme", next);
-      return next;
-    });
-  }
-
   async function toggleWicketAlerts() {
     if (typeof Notification === "undefined") {
       setError("Browser notifications are not supported in this browser.");
@@ -907,13 +946,23 @@ export default function Home() {
   }
 
   function toggleAudioCommentary() {
-    setAudioCommentary((prev) => {
-      const next = !prev;
-      if (!next && typeof window !== "undefined" && "speechSynthesis" in window) {
+    const next = !audioCommentary;
+    setAudioCommentary(next);
+    audioCommentaryRef.current = next;
+    if (!next) {
+      pendingSpeechRef.current = null;
+      speechBusyRef.current = false;
+      if (speechSafetyTimerRef.current) {
+        clearTimeout(speechSafetyTimerRef.current);
+        speechSafetyTimerRef.current = null;
+      }
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
         window.speechSynthesis.cancel();
       }
-      return next;
-    });
+      return;
+    }
+    const latestComm = balls.find((b) => Boolean(b.commentary))?.commentary;
+    speakCommentary(latestComm ?? "Live audio commentary enabled.");
   }
 
   async function handleAsk(questionText?: string) {
@@ -1048,23 +1097,13 @@ export default function Home() {
                 {wsStatus === "offline" && <line x1="2" y1="2" x2="22" y2="22" />}
               </svg>
             </span>
-            <button
-              type="button"
-              onClick={toggleTheme}
-              title="Switch light/dark theme"
-              className={`hidden sm:inline-flex h-8 items-center whitespace-nowrap rounded-lg border px-3 text-xs font-medium ${
-                isDark
-                  ? "border-white/15 bg-white/5 text-slate-200 hover:bg-white/10"
-                  : "border-[#e2e8f0] bg-[#f8fafc] text-[#334155] hover:bg-[#f1f5f9]"
-              }`}
-            >
-              {isDark ? "Light Mode" : "Dark Mode"}
-            </button>
+            <AnimatedThemeToggler />
             <button
               type="button"
               onClick={toggleWicketAlerts}
-              title="Toggle wicket push notifications"
-              className={`hidden sm:inline-flex h-8 items-center whitespace-nowrap rounded-lg border px-3 text-xs font-medium transition ${
+              title={alertsEnabled ? "Wicket push alerts enabled" : "Enable wicket push alerts"}
+              aria-label={alertsEnabled ? "Disable wicket alerts" : "Enable wicket alerts"}
+              className={`inline-flex h-8 w-8 sm:w-auto sm:px-2.5 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border text-xs font-medium transition ${
                 alertsEnabled
                   ? "border-[#10b981]/50 bg-[#10b981]/15 text-[#10b981]"
                   : isDark
@@ -1072,7 +1111,23 @@ export default function Home() {
                   : "border-[#e2e8f0] bg-[#f8fafc] text-[#334155] hover:bg-[#f1f5f9]"
               }`}
             >
-              {alertsEnabled ? "Wicket Alerts: On" : "Wicket Alerts"}
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.1"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
+                <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
+              </svg>
+              <span className="hidden sm:inline">
+                {alertsEnabled ? "Alerts: On" : "Alerts"}
+              </span>
             </button>
             {user ? (
               <>
@@ -1089,7 +1144,7 @@ export default function Home() {
                 <button
                   type="button"
                   onClick={handleLogout}
-                  className={`inline-flex h-8 items-center whitespace-nowrap rounded-lg border px-3 text-xs font-medium ${
+                  className={`inline-flex h-8 items-center whitespace-nowrap rounded-lg border px-2.5 sm:px-3 text-xs font-medium ${
                     isDark
                       ? "border-white/15 bg-white/5 text-slate-200 hover:bg-white/10"
                       : "border-[#e2e8f0] bg-[#f8fafc] text-[#334155] hover:bg-[#f1f5f9]"
@@ -1107,84 +1162,7 @@ export default function Home() {
                 Sign In
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen((v) => !v)}
-              aria-label="Toggle settings menu"
-              aria-expanded={mobileMenuOpen}
-              className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border text-xs font-bold sm:hidden ${
-                isDark
-                  ? "border-white/15 bg-white/5 text-slate-200 hover:bg-white/10"
-                  : "border-[#e2e8f0] bg-[#f8fafc] text-[#334155] hover:bg-[#f1f5f9]"
-              }`}
-            >
-              {mobileMenuOpen ? "✕" : "☰"}
-            </button>
           </div>
-
-          {mobileMenuOpen && (
-            <>
-              <div
-                className="fixed inset-0 z-30 sm:hidden"
-                onClick={() => setMobileMenuOpen(false)}
-              />
-              <div
-                className={`absolute right-4 top-12 z-40 w-56 rounded-xl border p-2 shadow-xl sm:hidden ${
-                  isDark
-                    ? "border-white/15 bg-[#131c2e] text-slate-200"
-                    : "border-[#e2e8f0] bg-white text-[#0f172a]"
-                }`}
-              >
-                {user && (
-                  <div className={`mb-1.5 border-b px-2.5 py-1.5 text-xs ${borderCol} ${mutedText}`}>
-                    Signed in as <strong>{user.name}</strong> ({user.role})
-                  </div>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    toggleTheme();
-                    setMobileMenuOpen(false);
-                  }}
-                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium ${
-                    isDark ? "hover:bg-white/10" : "hover:bg-slate-100"
-                  }`}
-                >
-                  <span>Theme</span>
-                  <span
-                    className={`rounded px-1.5 py-0.5 text-[11px] ${
-                      isDark ? "bg-white/10" : "bg-slate-100 text-slate-700"
-                    }`}
-                  >
-                    {isDark ? "Dark" : "Light"}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void toggleWicketAlerts();
-                    setMobileMenuOpen(false);
-                  }}
-                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium ${
-                    isDark ? "hover:bg-white/10" : "hover:bg-slate-100"
-                  }`}
-                >
-                  <span>Wicket Alerts</span>
-                  <span
-                    className={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${
-                      alertsEnabled
-                        ? "bg-[#10b981]/20 text-[#10b981]"
-                        : isDark
-                        ? "bg-white/10 text-slate-300"
-                        : "bg-slate-100 text-slate-600"
-                    }`}
-                  >
-                    {alertsEnabled ? "On" : "Off"}
-                  </span>
-                </button>
-              </div>
-            </>
-          )}
         </div>
 
         {/* Sub-header Match Title (mobile) */}
@@ -1203,42 +1181,44 @@ export default function Home() {
             className={`p-4 ${cardCls}`}
           >
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-sm font-bold">
-                {authMode === "login" ? "Sign in to Krikbuzz" : "Create Fan Account"}
-              </h2>
-              <div className="flex items-center gap-2 text-xs">
-                <button
-                  type="button"
-                  onClick={() => quickLogin("fan@krikbuzz.live", "fan123")}
-                  className={`rounded px-2.5 py-1 font-medium ${
-                    isDark
-                      ? "bg-white/10 text-slate-200 hover:bg-white/15"
-                      : "bg-[#f3f4f6] text-[#374151] hover:bg-[#e5e7eb]"
-                  }`}
-                >
-                  Demo Fan
-                </button>
-                <button
-                  type="button"
-                  onClick={() => quickLogin("admin@krikbuzz.live", "admin123")}
-                  className={`rounded px-2.5 py-1 font-medium ${
-                    isDark
-                      ? "bg-amber-500/20 text-amber-300 hover:bg-amber-500/30"
-                      : "bg-[#fef3c7] text-[#92400e] hover:bg-[#fde68a]"
-                  }`}
-                >
-                  Demo Admin
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAuthMode(null)}
-                  aria-label="Close sign in drawer"
-                  className={`rounded px-2 py-1 text-xs font-bold ${mutedText} hover:opacity-80`}
-                >
-                  ✕
-                </button>
+              <div className={`inline-flex rounded-lg border p-0.5 ${borderCol}`}>
+                {(
+                  [
+                    ["login", "Sign In"],
+                    ["signup", "Create Account"],
+                  ] as const
+                ).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => {
+                      setAuthError(null);
+                      setAuthMode(mode);
+                    }}
+                    className={`rounded-md px-3 py-1 text-xs font-bold transition ${
+                      authMode === mode
+                        ? "bg-[#2563eb] text-white"
+                        : `${mutedText} hover:opacity-80`
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
+              <button
+                type="button"
+                onClick={() => setAuthMode(null)}
+                aria-label="Close authentication drawer"
+                className={`rounded px-2 py-1 text-xs font-bold ${mutedText} hover:opacity-80`}
+              >
+                ✕
+              </button>
             </div>
+            <p className={`mb-2.5 text-xs ${mutedText}`}>
+              {authMode === "signup"
+                ? "Create your own account so your name appears in Fan Chat and Leaderboard."
+                : "Sign in with your email and password to predict and chat."}
+            </p>
             <form onSubmit={handleAuthSubmit} className="flex flex-col gap-2.5">
               {authMode === "signup" && (
                 <div>
@@ -2324,16 +2304,25 @@ export default function Home() {
 
                   {!user && canPredict && (
                     <div
-                      className={`mt-2.5 flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs ${subSurface}`}
+                      className={`mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs ${subSurface}`}
                     >
-                      <span className={mutedText}>Sign in to lock predictions</span>
-                      <button
-                        type="button"
-                        onClick={() => quickLogin("fan@krikbuzz.live", "fan123")}
-                        className="shrink-0 rounded bg-[#2563eb] px-2.5 py-1 font-bold text-white hover:bg-[#1d4ed8]"
-                      >
-                        Demo Fan
-                      </button>
+                      <span className={mutedText}>Sign in or create an account to predict</span>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openAuthDrawer("signup")}
+                          className={`rounded border px-2.5 py-1 font-semibold ${borderCol}`}
+                        >
+                          Sign Up
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openAuthDrawer("login")}
+                          className="rounded bg-[#2563eb] px-2.5 py-1 font-bold text-white hover:bg-[#1d4ed8]"
+                        >
+                          Sign In
+                        </button>
+                      </div>
                     </div>
                   )}
 
@@ -2543,14 +2532,14 @@ export default function Home() {
                     <div
                       className={`flex flex-1 items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${subSurface}`}
                     >
-                      <span className={`truncate ${mutedText}`}>Sign in to chat</span>
+                      <span className={`truncate ${mutedText}`}>Join chat with your name</span>
                       <div className="flex shrink-0 items-center gap-1">
                         <button
                           type="button"
-                          onClick={() => quickLogin("fan@krikbuzz.live", "fan123")}
+                          onClick={() => openAuthDrawer("signup")}
                           className={`rounded-md border px-2 py-1 text-[11px] font-semibold ${borderCol}`}
                         >
-                          Demo Fan
+                          Sign Up
                         </button>
                         <button
                           type="button"
