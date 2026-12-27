@@ -43,8 +43,8 @@ import type {
 } from "@/lib/types";
 
 type WsStatus = "connecting" | "live" | "reconnecting" | "offline";
-type TabKey = "live" | "stats" | "predict" | "chat" | "ask";
-type LeftTabKey = "live" | "stats";
+type TabKey = "live" | "stats" | "recent" | "predict" | "chat" | "ask";
+type LeftTabKey = "live" | "stats" | "recent";
 type SideTabKey = "predict" | "chat" | "ask";
 type MomentKind = "four" | "six" | "wicket" | "fifty" | "century";
 
@@ -253,7 +253,7 @@ export default function Home() {
 
   function selectTab(key: TabKey) {
     setActiveTab(key);
-    if (key === "live" || key === "stats") {
+    if (key === "live" || key === "stats" || key === "recent") {
       setLeftTab(key);
     } else {
       setSideTab(key);
@@ -2061,25 +2061,31 @@ export default function Home() {
 
         {/* Responsive 2-column grid on desktop (lg:), single column on mobile */}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start">
-          {/* Left Column (7/12): Live Feed or Match Analytics */}
+          {/* Left Column (7/12): Live Feed, Match Analytics, or Recent Matches */}
           <div
-            id={leftTab === "stats" ? "panel-stats" : "panel-live"}
+            id={`panel-${leftTab}`}
             role="tabpanel"
-            aria-labelledby={leftTab === "stats" ? "mobile-tab-stats" : "mobile-tab-live"}
+            aria-labelledby={`mobile-tab-${leftTab}`}
             className={`${
-              activeTab === "live" || activeTab === "stats" ? "flex" : "hidden"
+              activeTab === "live" || activeTab === "stats" || activeTab === "recent"
+                ? "flex"
+                : "hidden"
             } flex-col gap-3 lg:col-span-7 lg:flex`}
           >
             {/* Desktop Main View Switcher */}
             <div
               role="tablist"
               aria-label="Match centre view"
-              className={`hidden lg:grid lg:grid-cols-2 p-1 ${cardCls}`}
+              className={`hidden lg:grid lg:grid-cols-3 p-1 ${cardCls}`}
             >
               {(
                 [
                   ["live", "Ball by ball"],
-                  ["stats", "Analytics & Over Grid"],
+                  ["stats", "Analytics"],
+                  [
+                    "recent",
+                    recentMatches.length > 0 ? `Recent (${recentMatches.length})` : "Recent",
+                  ],
                 ] as const
               ).map(([key, label]) => {
                 const selected = leftTab === key;
@@ -2089,7 +2095,7 @@ export default function Home() {
                     type="button"
                     role="tab"
                     aria-selected={selected}
-                    onKeyDown={(e) => handleTabKeyDown(e, ["live", "stats"], key)}
+                    onKeyDown={(e) => handleTabKeyDown(e, ["live", "stats", "recent"], key)}
                     onClick={() => selectTab(key)}
                     className={`rounded-md py-2 text-xs font-bold transition active:scale-[0.98] ${
                       selected
@@ -2111,6 +2117,8 @@ export default function Home() {
                 inningsSummary={inningsSummary}
                 isDark={isDark}
               />
+            ) : leftTab === "recent" ? (
+              <RecentMatchesCard recentMatches={recentMatches} isDark={isDark} />
             ) : (
             <section className={`p-4 ${cardCls}`}>
               <div className="mb-2.5 flex items-center justify-between gap-2">
@@ -2355,13 +2363,14 @@ export default function Home() {
               })()}
             </section>
             )}
-            <RecentMatchesCard recentMatches={recentMatches} isDark={isDark} />
           </div>
 
           {/* Right Column (5/12): Predict / Chat / Ask AI */}
           <div
             className={`${
-              activeTab === "live" || activeTab === "stats" ? "hidden lg:flex" : "flex"
+              activeTab === "live" || activeTab === "stats" || activeTab === "recent"
+                ? "hidden lg:flex"
+                : "flex"
             } flex-col gap-3 lg:col-span-5 lg:sticky lg:top-16`}
           >
             {/* Desktop Sidebar Tabs */}
@@ -2538,10 +2547,7 @@ export default function Home() {
             {sideTab === "chat" && (
               <section id="panel-chat" role="tabpanel" className={`flex flex-col gap-2.5 p-3.5 ${cardCls}`}>
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-sm font-bold">Fan Chat</h2>
-                    <span className="inline-flex h-2 w-2 rounded-full bg-[#10b981]" />
-                  </div>
+                  <h2 className="text-sm font-bold">Fan Chat</h2>
                   <div className="flex items-center gap-2">
                     <span className={`text-[11px] ${mutedText}`}>5 msgs / 10s</span>
                     {user?.role === "admin" && chatMessages.length > 0 && (
@@ -2884,7 +2890,7 @@ export default function Home() {
       <nav
         role="tablist"
         aria-label="Mobile match navigation"
-        className={`fixed bottom-0 inset-x-0 z-30 grid grid-cols-5 border-t backdrop-blur-md lg:hidden ${
+        className={`fixed bottom-0 inset-x-0 z-30 grid grid-cols-6 border-t backdrop-blur-md lg:hidden ${
           isDark
             ? "border-[#232b3b] bg-[#131822]/95 text-slate-300"
             : "border-[#e2e8f0] bg-white/95 text-[#475569]"
@@ -2896,7 +2902,7 @@ export default function Home() {
               key: "live" as const,
               label: "Feed",
               icon: (
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <line x1="8" y1="6" x2="21" y2="6" />
                   <line x1="8" y1="12" x2="21" y2="12" />
                   <line x1="8" y1="18" x2="21" y2="18" />
@@ -2910,7 +2916,7 @@ export default function Home() {
               key: "stats" as const,
               label: "Stats",
               icon: (
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <line x1="18" y1="20" x2="18" y2="10" />
                   <line x1="12" y1="20" x2="12" y2="4" />
                   <line x1="6" y1="20" x2="6" y2="14" />
@@ -2918,10 +2924,20 @@ export default function Home() {
               ),
             },
             {
+              key: "recent" as const,
+              label: "Recent",
+              icon: (
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10" />
+                  <polyline points="12 6 12 12 16 14" />
+                </svg>
+              ),
+            },
+            {
               key: "predict" as const,
               label: "Predict",
               icon: (
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <circle cx="12" cy="12" r="10" />
                   <circle cx="12" cy="12" r="6" />
                   <circle cx="12" cy="12" r="2" />
@@ -2932,7 +2948,7 @@ export default function Home() {
               key: "chat" as const,
               label: "Chat",
               icon: (
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
                 </svg>
               ),
@@ -2941,7 +2957,7 @@ export default function Home() {
               key: "ask" as const,
               label: "Ask AI",
               icon: (
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
                   <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
                   <line x1="12" y1="19" x2="12" y2="22" />
@@ -2959,9 +2975,15 @@ export default function Home() {
               id={`mobile-tab-${tab.key}`}
               aria-selected={isSelected}
               aria-controls={`panel-${tab.key}`}
-              onKeyDown={(e) => handleTabKeyDown(e, ["live", "stats", "predict", "chat", "ask"], tab.key)}
+              onKeyDown={(e) =>
+                handleTabKeyDown(
+                  e,
+                  ["live", "stats", "recent", "predict", "chat", "ask"],
+                  tab.key
+                )
+              }
               onClick={() => selectTab(tab.key)}
-              className={`relative flex flex-col items-center justify-center gap-0.5 py-2 text-[11px] font-semibold transition active:scale-95 ${
+              className={`relative flex flex-col items-center justify-center gap-0.5 py-2 text-[10px] font-semibold transition active:scale-95 ${
                 isSelected
                   ? isDark
                     ? "text-[#10b981]"
@@ -2974,6 +2996,11 @@ export default function Home() {
                 {tab.key === "chat" && unreadChat > 0 && (
                   <span className="absolute -right-2.5 -top-1 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#10b981] px-1 text-[9px] font-bold text-white">
                     {unreadChat}
+                  </span>
+                )}
+                {tab.key === "recent" && recentMatches.length > 0 && (
+                  <span className="absolute -right-2.5 -top-1 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#2563eb] px-1 text-[9px] font-bold text-white">
+                    {recentMatches.length}
                   </span>
                 )}
               </span>
