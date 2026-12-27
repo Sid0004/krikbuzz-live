@@ -2,6 +2,11 @@
 
 A real-time, mobile-first cricket match centre featuring sub-second WebSocket fan-out, gapless reconnect replay, over-by-over predictions & live leaderboard, rate-limited & AI-moderated fan chat with floating reactions, interactive match analytics, and grounded AI commentary & Q&A.
 
+- **Live Web App (Vercel)**: https://krikbuzz-live-nu-nine.vercel.app
+- **Live API & Health Check (Railway)**: https://krikbuzz-live-production-7f7743f0.up.railway.app/api/health
+- **Architecture & Walkthrough Diagrams**: See [ARCHITECTURE.md](ARCHITECTURE.md) for Mermaid diagrams, full M1–M7 / G1–G2 / Bonus audit, and 100k-fan scaling notes.
+- **CI Pipeline**: `.github/workflows/ci.yml` runs backend build + Postgres/Redis contract tests and frontend lint/typecheck/build on every push.
+
 ---
 
 ## Architecture Overview
