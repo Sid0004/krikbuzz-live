@@ -90,7 +90,7 @@ jobs:
         run: npm run lint
 
       - name: Typecheck frontend
-        run: npx tsc --noEmit
+        run: npx next typegen && npx tsc --noEmit
 
       - name: Build frontend
         env:
