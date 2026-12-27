@@ -120,6 +120,8 @@ npm run dev:lan
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Primary model (auto-falls back on `429`/`503`) |
 | `SIMULATOR_INTERVAL_MS` | `3000` | Auto-loop delivery interval (`>= 500`, `0` disables simulator on secondary instances) |
 | `CORS_ORIGIN` | `http://localhost:3000` | Comma-separated allowed origins in production |
+| `ADMIN_SEED_EMAIL` | `admin@krikbuzz.live` | Admin login email provisioned on startup |
+| `ADMIN_SEED_PASSWORD` | — | Optional production password (`>= 6` chars) to provision/rotate admin credentials |
 
 ### Frontend (`frontend/.env.local`)
 | Variable | Example | Notes |
@@ -168,3 +170,28 @@ Starts `api-1` (simulator active) and `api-2` (`SIMULATOR_INTERVAL_MS=0`) behind
 4. **What breaks first at 100,000 fans**:
    - **First bottleneck**: Single-node Node.js `ws` socket count, file descriptors, and per-message JSON serialization CPU (`100k * serialized string` per delivery) plus PostgreSQL read spikes if thousands reconnect simultaneously.
    - **Mitigation path**: Horizontally scale stateless WS gateway nodes behind Nginx/L4 load balancer sharing Redis Pub/Sub (`G1`), serialize outbound frames once per ball rather than per socket, serve `GET /api/matches` and `balls?since=` snapshots from a short-TTL Redis read cache / read replica, and stagger client reconnect jitter.
+
+---
+
+## Feature Status
+
+| Area | Requirement | Status |
+| --- | --- | --- |
+| **M1** | Auth & Roles (`fan` signup forced, `admin` server RBAC, `403` enforcement) | Complete |
+| **M2** | Live Feed & Scorecard (sequenced deliveries, legal-ball overs, CRR/RRR) | Complete |
+| **M3** | Realtime & Reconnect Replay (`< 1s` fan-out across 50 clients, `since=<seq>` replay) | Complete |
+| **M4** | Predictions & Leaderboard (over-start locking, 1/fan/over, `10`/`3` scoring) | Complete |
+| **M5** | Fan Chat (realtime stream, `5/10s` rate limit → `429`, AI + regex moderation → `422`) | Complete |
+| **M6** | AI Features (non-blocking ball commentary + strictly grounded Ask AI + refusals) | Complete |
+| **M7** | Product Quality (mobile-first bottom nav, loading/empty/error states, ARIA, security headers) | Complete |
+| **G1** | Multi-instance WebSocket scaling across 2 API nodes via Redis Pub/Sub + Nginx | Complete |
+| **G2** | AI 3-highlight innings summary broadcast at innings completion | Complete |
+| **Bonus** | Wicket push notifications, offline PWA scorecard, Voice "Ask the match" (+ audio Listen) | Complete |
+| **Extra** | Match Analytics (`Over by over`, SVG `Runs`/`Worm`/`Run rate`/`Distribution`), Recent Match archive modal, GitHub Actions CI | Complete |
+
+---
+
+## AI Usage Log
+
+- **Runtime LLM (`@google/genai`)**: Used asynchronously for ball-by-ball commentary, chat safety moderation, 3-highlight innings summaries, and grounded `POST /api/matches/:id/ask` Q&A, paired with strict JSON-only prompts, prompt-injection guards, cooldown rate handling, and deterministic fallbacks so live play never stalls on quota limits.
+- **Development Assistance (Antigravity)**: Used iteratively to implement the backend engine, security hardening (JWT `HS256` pinning, DB role re-checks, advisory locks, Redis Lua sliding rate limits), React/Next.js mobile UI (`MatchAnalytics`, `RecentMatchesCard`, WebM overlays, Magic UI `AnimatedThemeToggler`), contract/unit tests, `ARCHITECTURE.md`, and `.github/workflows/ci.yml`. All changes were validated locally and in CI with `npm test` (`8/8` passing), `eslint`, `tsc --noEmit`, and `next build`.

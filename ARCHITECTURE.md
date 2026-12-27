@@ -130,7 +130,99 @@ flowchart TD
 
 ---
 
-## 4. Walkthrough Questions
+## 4. Data Model (PostgreSQL Schema & ERD)
+
+```mermaid
+erDiagram
+  users ||--o{ predictions : places
+  users ||--o{ chat_messages : writes
+  matches ||--o{ balls : records
+  matches ||--o{ predictions : accepts
+  matches ||--o{ chat_messages : hosts
+  matches ||--o{ innings_summaries : generates
+  matches ||--o{ match_history : archives
+
+  users {
+    uuid id PK
+    text email UK
+    text password_hash
+    text name
+    text role
+  }
+  matches {
+    text id PK
+    text title
+    text team_a
+    text team_b
+    text status
+    int current_innings
+    int total_overs
+    int next_seq
+    int cycle
+  }
+  balls {
+    uuid id PK
+    text match_id FK
+    int cycle
+    int seq
+    int innings
+    int over_num
+    int ball_in_over
+    boolean is_legal
+    text batsman
+    text bowler
+    int runs_batter
+    int runs_extras
+    boolean is_wicket
+    text commentary
+  }
+  predictions {
+    uuid id PK
+    text match_id FK
+    int cycle
+    uuid user_id FK
+    int innings
+    int over_num
+    text bucket
+    int points_awarded
+  }
+  chat_messages {
+    uuid id PK
+    text match_id FK
+    uuid user_id FK
+    text text
+    timestamptz created_at
+  }
+  innings_summaries {
+    uuid id PK
+    text match_id FK
+    int cycle
+    int innings
+    jsonb highlights
+  }
+  match_history {
+    uuid id PK
+    text match_id FK
+    int cycle
+    text result_text
+    jsonb scorecard_json
+  }
+```
+
+---
+
+## 5. Design Trade-offs
+
+| Decision | Chosen Approach | Alternative & Why Not |
+| --- | --- | --- |
+| **WebSocket Transport** | Native `ws` + lightweight JSON envelopes + custom `since=<seq>` replay | Avoided Socket.IO overhead so contract tests and browsers connect directly over `/ws` with minimal framing cost and single-serialization fan-out (`parseEventMeta`). |
+| **Concurrency & Locking** | PostgreSQL `FOR UPDATE` on `matches` (balls/simulator) + `FOR SHARE` (predictions) + Redis Lua `CHAT_RATE_LUA` | Prevents race conditions between ball 1 starting an over and a late prediction arriving, and avoids non-atomic `INCR` burst races in chat rate limits. |
+| **AI Latency & Reliability** | Fire-and-forget commentary hook + grounded JSON snapshot + deterministic fallback resolver | Keeps ball delivery `< 50ms` even when Gemini is slow or free-tier rate-limited (`429`/`503`), while still honoring strict refusal rules for unrecorded questions. |
+| **Infinite Demo Storage** | Cycle-scoped `balls` pruned past `cycle - 5` + compact `match_history` (`scorecard_json`) up to 12 cycles | Keeps PostgreSQL storage bounded on an always-live demo match while letting fans inspect recent finished match scorecards. |
+
+---
+
+## 6. Walkthrough Questions
 
 1. **How does a reconnecting fan get missed balls?**
    - Subscribe to Redis Pub/Sub **first** while `isReplaying = true` so live deliveries arriving mid-query buffer in `pendingLive`.
