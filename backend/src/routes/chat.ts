@@ -7,43 +7,86 @@ import { askMatchQuestion, moderateChatMessage } from "../services/ai.js";
 
 export const chatAndAskRouter = Router();
 
+const MATCH_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const RATE_LIMIT_MAX = 5;
-const RATE_LIMIT_WINDOW_SEC = 10;
+const RATE_LIMIT_WINDOW_MS = 10_000;
 
-async function checkChatRateLimit(userId: string): Promise<boolean> {
-  if (redis.status !== "ready") return true;
-  const key = `ratelimit:chat:${userId}`;
+// Atomic sliding-window check + add in Redis to avoid concurrent burst race conditions
+const CHAT_RATE_LUA = `
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local windowStart = now - tonumber(ARGV[2])
+local maxCount = tonumber(ARGV[3])
+local member = ARGV[4]
+local ttlSec = tonumber(ARGV[5])
+
+redis.call('ZREMRANGEBYSCORE', key, 0, windowStart)
+local count = redis.call('ZCARD', key)
+if count >= maxCount then
+  return 0
+end
+redis.call('ZADD', key, now, member)
+redis.call('EXPIRE', key, ttlSec)
+return 1
+`;
+
+const localChatBuckets = new Map<string, number[]>();
+
+function checkLocalChatRateLimit(userId: string): boolean {
   const now = Date.now();
-  const windowStart = now - RATE_LIMIT_WINDOW_SEC * 1000;
-
-  const pipeline = redis.multi();
-  pipeline.zremrangebyscore(key, 0, windowStart);
-  pipeline.zcard(key);
-  const results = await pipeline.exec();
-  const count = Number(results?.[1]?.[1] ?? 0);
-
-  if (count >= RATE_LIMIT_MAX) {
+  const windowStart = now - RATE_LIMIT_WINDOW_MS;
+  const recent = (localChatBuckets.get(userId) ?? []).filter((t) => t > windowStart);
+  if (recent.length >= RATE_LIMIT_MAX) {
+    localChatBuckets.set(userId, recent);
     return false;
   }
-
-  await redis
-    .multi()
-    .zadd(key, now, `${now}-${Math.random()}`)
-    .expire(key, RATE_LIMIT_WINDOW_SEC + 1)
-    .exec();
-
+  recent.push(now);
+  localChatBuckets.set(userId, recent);
   return true;
+}
+
+async function checkChatRateLimit(userId: string): Promise<boolean> {
+  if (redis.status !== "ready") {
+    return checkLocalChatRateLimit(userId);
+  }
+  try {
+    const key = `ratelimit:chat:${userId}`;
+    const now = Date.now();
+    const member = `${now}-${Math.random().toString(36).slice(2, 10)}`;
+    const allowed = await redis.eval(
+      CHAT_RATE_LUA,
+      1,
+      key,
+      now,
+      RATE_LIMIT_WINDOW_MS,
+      RATE_LIMIT_MAX,
+      member,
+      Math.ceil(RATE_LIMIT_WINDOW_MS / 1000) + 1
+    );
+    return Number(allowed) === 1;
+  } catch {
+    return checkLocalChatRateLimit(userId);
+  }
 }
 
 chatAndAskRouter.get("/matches/:id/chat", async (req, res) => {
   try {
     const matchId = String(req.params.id);
+    if (!MATCH_ID_RE.test(matchId)) {
+      res.status(400).json({ error: "Invalid match ID" });
+      return;
+    }
+    const matchCheck = await pool.query(`SELECT id FROM matches WHERE id = $1`, [matchId]);
+    if (matchCheck.rowCount === 0) {
+      res.status(404).json({ error: "Match not found" });
+      return;
+    }
     const rowsRes = await pool.query(
       `SELECT c.id, c.match_id, c.user_id, u.name AS user_name, c.text, c.created_at
        FROM chat_messages c
        JOIN users u ON u.id = c.user_id
        WHERE c.match_id = $1
-       ORDER BY c.created_at DESC
+       ORDER BY c.created_at DESC, c.id DESC
        LIMIT 50`,
       [matchId]
     );
@@ -57,8 +100,13 @@ chatAndAskRouter.get("/matches/:id/chat", async (req, res) => {
 chatAndAskRouter.post("/matches/:id/chat", requireAuth, async (req: AuthRequest, res) => {
   try {
     const matchId = String(req.params.id);
+    if (!MATCH_ID_RE.test(matchId)) {
+      res.status(400).json({ error: "Invalid match ID" });
+      return;
+    }
     const user = req.user!;
-    const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+    const rawText = typeof req.body?.text === "string" ? req.body.text : "";
+    const text = rawText.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
 
     if (!text || text.length > 300) {
       res.status(400).json({ error: "Chat message must be 1–300 characters" });
@@ -111,7 +159,12 @@ chatAndAskRouter.post("/matches/:id/chat", requireAuth, async (req: AuthRequest,
 chatAndAskRouter.post("/matches/:id/ask", async (req, res) => {
   try {
     const matchId = String(req.params.id);
-    const question = typeof req.body?.question === "string" ? req.body.question.trim() : "";
+    if (!MATCH_ID_RE.test(matchId)) {
+      res.status(400).json({ error: "Invalid match ID" });
+      return;
+    }
+    const rawQuestion = typeof req.body?.question === "string" ? req.body.question : "";
+    const question = rawQuestion.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
     if (!question || question.length > 300) {
       res.status(400).json({ error: "Question must be 1–300 characters" });
       return;
@@ -125,6 +178,55 @@ chatAndAskRouter.post("/matches/:id/ask", async (req, res) => {
       return;
     }
     console.error("[ask] error:", err);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+const VALID_REACTIONS = new Set(["heart", "confetti", "fire", "clap"]);
+const localReactionBuckets = new Map<string, number[]>();
+
+chatAndAskRouter.post("/matches/:id/react", async (req, res) => {
+  try {
+    const matchId = String(req.params.id);
+    if (!MATCH_ID_RE.test(matchId)) {
+      res.status(400).json({ error: "Invalid match ID" });
+      return;
+    }
+    const kind = typeof req.body?.kind === "string" ? req.body.kind : "";
+    if (!VALID_REACTIONS.has(kind)) {
+      res.status(400).json({ error: "Invalid reaction kind" });
+      return;
+    }
+
+    const ip = req.ip || req.socket.remoteAddress || "unknown";
+    const now = Date.now();
+    const recent = (localReactionBuckets.get(ip) ?? []).filter((t) => t > now - 10_000);
+    if (recent.length >= 25) {
+      res.status(429).json({ error: "Too many reactions, slow down slightly" });
+      return;
+    }
+    recent.push(now);
+    localReactionBuckets.set(ip, recent);
+
+    const matchCheck = await pool.query(`SELECT id FROM matches WHERE id = $1`, [matchId]);
+    if (matchCheck.rowCount === 0) {
+      res.status(404).json({ error: "Match not found" });
+      return;
+    }
+
+    const reaction = {
+      id: `${now}-${Math.random().toString(36).slice(2, 8)}`,
+      kind,
+    };
+    await publishMatchEvent(matchId, {
+      type: "reaction",
+      matchId,
+      reaction,
+    });
+
+    res.status(201).json({ reaction });
+  } catch (err) {
+    console.error("[react] error:", err);
     res.status(500).json({ error: "Internal server error" });
   }
 });

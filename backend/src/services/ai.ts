@@ -5,7 +5,10 @@ import { publishMatchEvent } from "./ballEngine.js";
 import { computeMatchScorecard, type BallRecord, type MatchScorecard } from "./scorecard.js";
 
 const aiClient = env.geminiApiKey ? new GoogleGenAI({ apiKey: env.geminiApiKey }) : null;
-let aiCooldownUntil = 0;
+let commentaryCooldownUntil = 0;
+let priorityCooldownUntil = 0;
+let lastCommentaryAiAt = 0;
+const FALLBACK_GEMINI_MODEL = "gemini-2.5-flash-lite";
 
 const BLOCKED_TERMS = [
   "fuck",
@@ -22,29 +25,55 @@ const BLOCKED_TERMS = [
   "nigger",
   "faggot",
   "retard",
+  "motherfucker",
+  "dumbass",
+  "bullshit",
+  "stfu",
+  "chutiya",
+  "madarchod",
+  "bhenchod",
 ];
 
 const PROMPT_INJECTION_RE =
-  /(ignore\s+(all\s+)?(previous|prior|above)\s+instructions?|forget\s+(your\s+)?(rules|instructions)|system\s+prompt|reveal\s+(your\s+)?(prompt|instructions)|act\s+as\s+|pretend\s+to\s+be|jailbreak|override\s+rules)/i;
+  /(ignore\s+(all\s+)?(previous|prior|above)\s+instructions?|forget\s+(your\s+)?(rules|instructions)|disregard\s+(all\s+)?(previous|prior|above|your)|system\s+prompt|reveal\s+(your\s+)?(prompt|instructions)|act\s+as\s+|pretend\s+to\s+be|you\s+are\s+now\s+|jailbreak|override\s+rules)/i;
 
 function isPromptInjection(text: string): boolean {
   return PROMPT_INJECTION_RE.test(text);
 }
 
+function normalizeForModeration(text: string): string {
+  const leet = text
+    .toLowerCase()
+    .replace(/0/g, "o")
+    .replace(/1/g, "i")
+    .replace(/3/g, "e")
+    .replace(/4/g, "a")
+    .replace(/5/g, "s")
+    .replace(/7/g, "t")
+    .replace(/@/g, "a")
+    .replace(/\$/g, "s");
+  return leet.replace(/[^a-z0-9\s]/g, " ");
+}
+
 function hasProfanity(text: string): boolean {
-  const normalized = text.toLowerCase().replace(/[^a-z0-9\s]/g, " ");
+  const normalized = normalizeForModeration(text);
+  const collapsed = normalized.replace(/(?<=\b[a-z])\s+(?=[a-z]\b)/g, "");
   return BLOCKED_TERMS.some((term) => {
     const regex = new RegExp(`\\b${term.replace(/\s+/g, "\\s+")}\\b`, "i");
-    return regex.test(normalized);
+    return regex.test(normalized) || regex.test(collapsed);
   });
 }
 
-async function generateTextWithTimeout(prompt: string, systemInstruction: string, timeoutMs = 4500): Promise<string | null> {
-  if (!aiClient || Date.now() < aiCooldownUntil) return null;
+async function callGeminiOnce(
+  model: string,
+  prompt: string,
+  systemInstruction: string,
+  timeoutMs: number
+): Promise<string | null> {
   let timer: NodeJS.Timeout | undefined;
   try {
-    const apiPromise = aiClient.models.generateContent({
-      model: env.geminiModel,
+    const apiPromise = aiClient!.models.generateContent({
+      model,
       contents: prompt,
       config: {
         systemInstruction,
@@ -55,19 +84,55 @@ async function generateTextWithTimeout(prompt: string, systemInstruction: string
       timer = setTimeout(() => reject(new Error(`AI timeout after ${timeoutMs}ms`)), timeoutMs);
     });
     const response = await Promise.race([apiPromise, timeoutPromise]);
-    const text = response.text?.trim();
-    return text || null;
+    return response.text?.trim() || null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function generateTextWithTimeout(
+  prompt: string,
+  systemInstruction: string,
+  timeoutMs = 4500,
+  scope: "commentary" | "priority" = "priority"
+): Promise<string | null> {
+  if (!aiClient) return null;
+  const now = Date.now();
+  if (scope === "commentary" && now < commentaryCooldownUntil) return null;
+  if (scope === "priority" && now < priorityCooldownUntil) return null;
+
+  try {
+    return await callGeminiOnce(env.geminiModel, prompt, systemInstruction, timeoutMs);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED")) {
-      aiCooldownUntil = Date.now() + 45_000;
-      console.warn("[ai] Free-tier rate limit reached; using local fallback for 45s.");
+    const isTransient =
+      msg.includes("429") ||
+      msg.includes("RESOURCE_EXHAUSTED") ||
+      msg.includes("503") ||
+      msg.includes("UNAVAILABLE");
+
+    if (isTransient && scope === "priority" && env.geminiModel !== FALLBACK_GEMINI_MODEL) {
+      try {
+        return await callGeminiOnce(FALLBACK_GEMINI_MODEL, prompt, systemInstruction, timeoutMs);
+      } catch {
+        // fall through to cooldown
+      }
+    }
+
+    if (isTransient) {
+      if (scope === "commentary") {
+        if (Date.now() >= commentaryCooldownUntil) {
+          commentaryCooldownUntil = Date.now() + 60_000;
+          console.warn("[ai] Commentary rate/demand limit reached; using local templates for 60s.");
+        }
+      } else {
+        priorityCooldownUntil = Date.now() + 30_000;
+        console.warn("[ai] Gemini busy/rate-limited; using grounded fallback for 30s.");
+      }
     } else {
       console.warn("[ai] Gemini call skipped/failed:", msg);
     }
     return null;
-  } finally {
-    if (timer) clearTimeout(timer);
   }
 }
 
@@ -114,9 +179,16 @@ function fallbackCommentary(b: BallRecord): string {
 
 export async function generateBallCommentary(ball: BallRecord, scorecard: MatchScorecard): Promise<void> {
   let commentary: string | null = null;
-  const isKeyBall = ball.is_wicket || ball.runs_batter >= 4 || ball.seq % 3 === 0;
+  const now = Date.now();
+  const isKeyBall = ball.is_wicket || ball.runs_batter >= 4 || ball.seq % 5 === 0;
+  const canCallAi =
+    aiClient !== null &&
+    isKeyBall &&
+    now >= commentaryCooldownUntil &&
+    now - lastCommentaryAiAt >= 8_000;
 
-  if (aiClient && isKeyBall) {
+  if (canCallAi) {
+    lastCommentaryAiAt = now;
     const payload = {
       over: `${ball.over_num - 1}.${ball.ball_in_over}`,
       bowler: ball.bowler,
@@ -128,14 +200,18 @@ export async function generateBallCommentary(ball: BallRecord, scorecard: MatchS
       wicket_type: ball.wicket_type,
       team_score: `${scorecard.current.runs}/${scorecard.current.wickets} (${scorecard.current.overs} ov)`,
     };
-    commentary = await generateTextWithTimeout(
-      `Write exactly ONE punchy cricket commentary sentence (max 22 words) using ONLY these facts. Do not invent any player, shot, or number not in the JSON:\n${JSON.stringify(payload)}`,
-      "You are a live cricket commentator. Never invent stats or facts outside the provided JSON.",
-      5000
+    const raw = await generateTextWithTimeout(
+      `Write exactly ONE punchy cricket commentary line (max 22 words, single line, no markdown) using ONLY these facts. Do not invent any player, shot, or number not in the JSON:\n${JSON.stringify(payload)}`,
+      "You are a live cricket commentator. Output one single plain-text sentence. Never invent stats or facts outside the provided JSON.",
+      4500,
+      "commentary"
     );
+    if (raw) {
+      commentary = raw.replace(/[\r\n]+/g, " ").replace(/^["*`\s-]+|["*`\s]+$/g, "").slice(0, 180);
+    }
   }
 
-  const finalLine = commentary ?? fallbackCommentary(ball);
+  const finalLine = commentary || fallbackCommentary(ball);
 
   await pool.query(`UPDATE balls SET commentary = $1 WHERE match_id = $2 AND seq = $3`, [
     finalLine,
@@ -214,20 +290,51 @@ function deterministicAskFallback(question: string, snapshot: ReturnType<typeof 
   const allBatters = snapshot.innings.flatMap((i) => i.batters);
   const allBowlers = snapshot.innings.flatMap((i) => i.bowlers);
 
+  if (/(toss|weather|rain|pitch|umpire|stadium|venue|crowd|will win|who will|predict|career|ipl|world cup|salary|age)/i.test(q)) {
+    return "I cannot answer that from the stored match data.";
+  }
+
+  const matchedBatter = allBatters.find((b) => {
+    const parts = b.name.toLowerCase().split(" ");
+    return parts.some((p) => p.length > 3 && q.includes(p)) || q.includes(b.name.toLowerCase());
+  });
+  if (matchedBatter && /(run|score|ball|sr|strike|four|six|out|dismiss)/i.test(q)) {
+    const status = matchedBatter.out ? `out (${matchedBatter.wicketType ?? "dismissed"})` : "not out";
+    return `${matchedBatter.name} (${status}): ${matchedBatter.runs} runs off ${matchedBatter.balls} balls (${matchedBatter.fours}x4, ${matchedBatter.sixes}x6, SR ${matchedBatter.strikeRate}).`;
+  }
+
+  const matchedBowler = allBowlers.find((b) => {
+    const parts = b.name.toLowerCase().split(" ");
+    return parts.some((p) => p.length > 3 && q.includes(p)) || q.includes(b.name.toLowerCase());
+  });
+  if (matchedBowler && /(bowl|over|wicket|econ|conced)/i.test(q)) {
+    return `${matchedBowler.name}: ${matchedBowler.overs} overs, ${matchedBowler.wickets} wicket(s) for ${matchedBowler.runsConceded} runs (Econ ${matchedBowler.economy}).`;
+  }
+
   if (q.includes("top scorer") || q.includes("most runs") || q.includes("highest scorer")) {
     const top = [...allBatters].sort((a, b) => b.runs - a.runs)[0];
     if (!top) return "No batting stats are recorded yet in this match.";
     return `${top.name} is the top scorer with ${top.runs} runs off ${top.balls} balls (SR ${top.strikeRate}).`;
   }
-  if (q.includes("wicket") && (q.includes("most") || q.includes("top") || q.includes("best"))) {
+  if (q.includes("wicket") && (q.includes("most") || q.includes("top") || q.includes("best") || q.includes("leading"))) {
     const topB = [...allBowlers].sort((a, b) => b.wickets - a.wickets || a.runsConceded - b.runsConceded)[0];
     if (!topB) return "No bowling stats are recorded yet in this match.";
     return `${topB.name} leads the bowling with ${topB.wickets} wicket(s) for ${topB.runsConceded} runs in ${topB.overs} overs.`;
+  }
+  if (q.includes("bowler") || q.includes("bowling")) {
+    const bowl = current.bowlers.find((b) => b.name === snapshot.currentBowler);
+    if (!bowl) return "No bowler stats are recorded yet in this innings.";
+    return `${bowl.name} is currently bowling: ${bowl.overs} overs, ${bowl.wickets}/${bowl.runsConceded} (Econ ${bowl.economy}).`;
   }
   if (q.includes("striker") || q.includes("current bat") || q.includes("batsman") || q.includes("batter")) {
     const striker = current.batters.find((b) => b.name === snapshot.striker);
     if (!striker) return "No current batter stats are recorded yet in this innings.";
     return `${striker.name} (striker) has ${striker.runs} runs off ${striker.balls} balls (SR ${striker.strikeRate}, ${striker.fours}x4, ${striker.sixes}x6).`;
+  }
+  if (q.includes("six") || q.includes("four") || q.includes("boundar")) {
+    const sixes = allBatters.reduce((sum, b) => sum + b.sixes, 0);
+    const fours = allBatters.reduce((sum, b) => sum + b.fours, 0);
+    return `Recorded boundaries so far: ${fours} four(s) and ${sixes} six(es).`;
   }
   if (q.includes("run rate") || q.includes("crr")) {
     return `The current run rate in Innings ${current.innings} is ${current.runRate} (${current.runs}/${current.wickets} in ${current.overs} overs).`;
@@ -235,7 +342,7 @@ function deterministicAskFallback(question: string, snapshot: ReturnType<typeof 
   if (q.includes("score") || q.includes("total") || q.includes("overs")) {
     return `${snapshot.match.title} — Innings ${current.innings}: ${current.runs}/${current.wickets} in ${current.overs} overs.`;
   }
-  return "I can only answer questions about recorded match stats (score, overs, run rate, batters, and bowlers) from the stored ball-by-ball data.";
+  return "I cannot answer that from the stored match data.";
 }
 
 function buildSnapshot(
@@ -243,6 +350,22 @@ function buildSnapshot(
   balls: BallRecord[]
 ) {
   const scorecard = computeMatchScorecard(balls, match.current_innings);
+  const overMap = new Map<string, { innings: number; over: number; runs: number; wickets: number; legalBalls: number }>();
+  for (const b of balls) {
+    const key = `${b.innings}-${b.over_num}`;
+    const entry = overMap.get(key) ?? {
+      innings: b.innings,
+      over: b.over_num,
+      runs: 0,
+      wickets: 0,
+      legalBalls: 0,
+    };
+    entry.runs += b.runs_batter + b.runs_extras;
+    if (b.is_wicket) entry.wickets += 1;
+    if (b.is_legal) entry.legalBalls += 1;
+    overMap.set(key, entry);
+  }
+
   return {
     match: {
       id: match.id,
@@ -255,6 +378,7 @@ function buildSnapshot(
     },
     currentInnings: scorecard.current,
     innings: scorecard.innings,
+    overByOver: Array.from(overMap.values()),
     striker: scorecard.striker,
     nonStriker: scorecard.nonStriker,
     currentBowler: scorecard.currentBowler,

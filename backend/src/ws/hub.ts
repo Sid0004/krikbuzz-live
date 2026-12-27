@@ -14,8 +14,21 @@ interface ClientState {
   isAlive: boolean;
 }
 
+const MATCH_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const MAX_PENDING_LIVE = 500;
+
 const matchClients = new Map<string, Set<ClientState>>();
-const subscribedChannels = new Set<string>();
+const redisSubPromises = new Map<string, Promise<void>>();
+const localBusHandlers = new Map<string, (raw: string) => void>();
+let redisListenersRegistered = false;
+
+function broadcastRaw(matchId: string, rawMessage: string) {
+  const clients = matchClients.get(matchId);
+  if (!clients) return;
+  for (const c of clients) {
+    dispatchToClient(c, rawMessage);
+  }
+}
 
 function addClient(client: ClientState) {
   let set = matchClients.get(client.matchId);
@@ -32,6 +45,16 @@ function removeClient(client: ClientState) {
     set.delete(client);
     if (set.size === 0) {
       matchClients.delete(client.matchId);
+      const localHandler = localBusHandlers.get(client.matchId);
+      if (localHandler) {
+        localMatchBus.off(`match:${client.matchId}`, localHandler);
+        localBusHandlers.delete(client.matchId);
+      }
+      const channel = `match:${client.matchId}:balls`;
+      if (redisSubPromises.has(channel) && redisSub.status === "ready") {
+        redisSubPromises.delete(channel);
+        void redisSub.unsubscribe(channel).catch(() => {});
+      }
     }
   }
 }
@@ -40,7 +63,9 @@ function dispatchToClient(client: ClientState, rawMessage: string) {
   if (client.ws.readyState !== WebSocket.OPEN) return;
 
   if (client.isReplaying) {
-    client.pendingLive.push(rawMessage);
+    if (client.pendingLive.length < MAX_PENDING_LIVE) {
+      client.pendingLive.push(rawMessage);
+    }
     return;
   }
 
@@ -56,44 +81,62 @@ function dispatchToClient(client: ClientState, rawMessage: string) {
   }
 }
 
-async function ensureChannelSubscribed(matchId: string) {
-  const channel = `match:${matchId}:balls`;
-  if (subscribedChannels.has(channel)) return;
-  subscribedChannels.add(channel);
-
-  if (redisSub.status === "ready") {
-    await redisSub.subscribe(channel).catch((err) => {
-      console.error(`[ws] Redis subscribe failed for ${channel}:`, err.message);
-      subscribedChannels.delete(channel);
-    });
-  } else {
-    localMatchBus.on(`match:${matchId}`, (raw: string) => {
-      const clients = matchClients.get(matchId);
-      if (!clients) return;
-      for (const c of clients) {
-        dispatchToClient(c, raw);
-      }
-    });
+async function ensureChannelSubscribed(matchId: string): Promise<void> {
+  if (!localBusHandlers.has(matchId)) {
+    const handler = (raw: string) => broadcastRaw(matchId, raw);
+    localBusHandlers.set(matchId, handler);
+    localMatchBus.on(`match:${matchId}`, handler);
   }
+
+  const channel = `match:${matchId}:balls`;
+  if (redisSub.status !== "ready") return;
+
+  let existing = redisSubPromises.get(channel);
+  if (!existing) {
+    existing = redisSub
+      .subscribe(channel)
+      .then(() => undefined)
+      .catch((err) => {
+        console.error(`[ws] Redis subscribe failed for ${channel}:`, err.message);
+        redisSubPromises.delete(channel);
+      });
+    redisSubPromises.set(channel, existing);
+  }
+  await existing;
 }
 
 export function attachWebSocketHub(server: HttpServer): WebSocketServer {
-  const wss = new WebSocketServer({ server, path: "/ws" });
-
-  redisSub.on("message", (channel, message) => {
-    const match = /^match:(.+):balls$/.exec(channel);
-    if (!match) return;
-    const matchId = match[1]!;
-    const clients = matchClients.get(matchId);
-    if (!clients) return;
-    for (const c of clients) {
-      dispatchToClient(c, message);
-    }
+  const wss = new WebSocketServer({
+    server,
+    path: "/ws",
+    maxPayload: 16 * 1024,
   });
+
+  if (!redisListenersRegistered) {
+    redisListenersRegistered = true;
+
+    redisSub.on("message", (channel, message) => {
+      const match = /^match:(.+):balls$/.exec(channel);
+      if (!match) return;
+      broadcastRaw(match[1]!, message);
+    });
+
+    redisSub.on("ready", () => {
+      redisSubPromises.clear();
+      for (const matchId of matchClients.keys()) {
+        void ensureChannelSubscribed(matchId);
+      }
+    });
+  }
 
   wss.on("connection", async (ws, req) => {
     const url = new URL(req.url ?? "/ws", `http://${req.headers.host ?? "localhost"}`);
     const matchId = url.searchParams.get("matchId") ?? "demo";
+    if (!MATCH_ID_RE.test(matchId)) {
+      ws.close(1008, "Invalid matchId");
+      return;
+    }
+
     const sinceParam = Number(url.searchParams.get("since") ?? "0");
     const since = Number.isFinite(sinceParam) && sinceParam >= 0 ? Math.floor(sinceParam) : 0;
 
@@ -121,6 +164,15 @@ export function attachWebSocketHub(server: HttpServer): WebSocketServer {
     addClient(client);
 
     try {
+      const matchCheck = await pool.query(`SELECT id FROM matches WHERE id = $1`, [matchId]);
+      if (matchCheck.rowCount === 0) {
+        removeClient(client);
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close(1008, "Match not found");
+        }
+        return;
+      }
+
       await ensureChannelSubscribed(matchId);
 
       // Replay missed balls in strict seq order before flushing live buffer

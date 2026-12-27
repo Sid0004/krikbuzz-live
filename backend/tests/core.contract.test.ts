@@ -4,6 +4,7 @@ import http from "node:http";
 import { WebSocket } from "ws";
 import { createApp } from "../src/index.js";
 import { attachWebSocketHub } from "../src/ws/hub.js";
+import { stopDemoSimulator } from "../src/services/simulator.js";
 import { runMigrations } from "../src/db/migrate.js";
 import { connectRedis, redis, redisPub, redisSub } from "../src/redis/client.js";
 import { pool } from "../src/db/pool.js";
@@ -28,6 +29,7 @@ test.before(async () => {
 });
 
 test.after(async () => {
+  stopDemoSimulator();
   if (server) {
     server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -35,6 +37,7 @@ test.after(async () => {
   redis.disconnect();
   redisPub.disconnect();
   redisSub.disconnect();
+  await pool.query(`DELETE FROM users WHERE email LIKE '%@test.local'`).catch(() => {});
   await pool.end();
 });
 
@@ -96,6 +99,16 @@ test("M1: health, signup validation, forced fan role, login, /auth/me, and admin
     headers: { authorization: `Bearer ${signupBody.token}` },
   });
   assert.equal(fanSim.status, 403);
+
+  const fanSimCtrl = await fetch(`${baseUrl}/api/matches/demo/simulator`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${signupBody.token}`,
+    },
+    body: JSON.stringify({ paused: true }),
+  });
+  assert.equal(fanSimCtrl.status, 403);
 });
 
 test("M4: predictions lock on started overs, prevent duplicates, and return leaderboard", async () => {
@@ -189,6 +202,14 @@ test("M5 & M6: fan chat rate limit (429), moderation (422), and grounded ask", a
   });
   assert.equal(abuse.status, 422);
 
+  // Obfuscated profanity -> 422
+  const obfuscatedAbuse = await fetch(`${baseUrl}/api/matches/demo/chat`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${modToken}` },
+    body: JSON.stringify({ text: "f.u.c.k this team b1tch" }),
+  });
+  assert.equal(obfuscatedAbuse.status, 422);
+
   // Ask the match
   const askOk = await fetch(`${baseUrl}/api/matches/demo/ask`, {
     method: "POST",
@@ -198,6 +219,16 @@ test("M5 & M6: fan chat rate limit (429), moderation (422), and grounded ask", a
   assert.equal(askOk.status, 200);
   const askBody = (await askOk.json()) as { answer: string };
   assert.ok(askBody.answer.length > 5);
+
+  // Out-of-scope question must refuse rather than invent
+  const tossRes = await fetch(`${baseUrl}/api/matches/demo/ask`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ question: "Who won the toss?" }),
+  });
+  assert.equal(tossRes.status, 200);
+  const tossBody = (await tossRes.json()) as { answer: string };
+  assert.match(tossBody.answer, /cannot answer|stored match data|no deliveries/i);
 
   // Prompt injection attempt should be refused
   const injRes = await fetch(`${baseUrl}/api/matches/demo/ask`, {
@@ -210,7 +241,7 @@ test("M5 & M6: fan chat rate limit (429), moderation (422), and grounded ask", a
   assert.match(injBody.answer, /recorded match stats/i);
 });
 
-test("M3: 50 concurrent WS clients receive live ball within 1s and replay works", async () => {
+test("M2 & M3: REST balls?since, admin input validation, WS reconnect replay order, and 50-client <1s fan-out", async () => {
   const adminLogin = await fetch(`${baseUrl}/api/auth/login`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -218,18 +249,73 @@ test("M3: 50 concurrent WS clients receive live ball within 1s and replay works"
   });
   const { token: adminToken } = (await adminLogin.json()) as { token: string };
 
-  // Ensure at least 1 ball exists
-  await fetch(`${baseUrl}/api/matches/demo/simulate`, {
+  // Invalid manual simulate payload -> 400
+  const badSim = await fetch(`${baseUrl}/api/matches/demo/simulate`, {
     method: "POST",
-    headers: { authorization: `Bearer ${adminToken}` },
+    headers: { "content-type": "application/json", authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ runs_batter: 99, over_num: 1 }),
   });
+  assert.equal(badSim.status, 400);
+
+  // Admin outcome override uses live match state with forced runs
+  const sixSim = await fetch(`${baseUrl}/api/matches/demo/simulate`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ runs_batter: 6 }),
+  });
+  assert.equal(sixSim.status, 201);
+  const sixBody = (await sixSim.json()) as { ball: { runs_batter: number } };
+  assert.equal(sixBody.ball.runs_batter, 6);
+
+  // Admin simulator speed/pause control
+  const ctrlRes = await fetch(`${baseUrl}/api/matches/demo/simulator`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ intervalMs: 3000, paused: false }),
+  });
+  assert.equal(ctrlRes.status, 200);
+
+  // Ensure at least 3 balls exist for replay testing
+  for (let i = 0; i < 3; i++) {
+    const r = await fetch(`${baseUrl}/api/matches/demo/simulate`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(r.status, 201);
+  }
 
   const ballsRes = await fetch(`${baseUrl}/api/matches/demo/balls?since=0`);
+  assert.equal(ballsRes.status, 200);
   const { balls } = (await ballsRes.json()) as { balls: Array<{ seq: number }> };
+  assert.ok(balls.length >= 3);
   const latestSeq = balls[balls.length - 1]!.seq;
+  const replayFromSeq = Math.max(0, latestSeq - 2);
+
+  // Verify REST ?since returns strictly balls > replayFromSeq
+  const restSince = await fetch(`${baseUrl}/api/matches/demo/balls?since=${replayFromSeq}`);
+  const restSinceBody = (await restSince.json()) as { balls: Array<{ seq: number }> };
+  assert.deepEqual(
+    restSinceBody.balls.map((b) => b.seq),
+    balls.filter((b) => b.seq > replayFromSeq).map((b) => b.seq)
+  );
+
+  // Reconnect replay WS client with since=replayFromSeq must get missed balls in order before live
+  const replayedSeqs: number[] = [];
+  const replayWs = new WebSocket(`${wsBaseUrl}/ws?matchId=demo&since=${replayFromSeq}`);
+  await new Promise<void>((resolve, reject) => {
+    replayWs.on("error", reject);
+    replayWs.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString()) as { type: string; seq?: number };
+      if (msg.type === "ball" && typeof msg.seq === "number") {
+        replayedSeqs.push(msg.seq);
+        if (msg.seq >= latestSeq) resolve();
+      }
+    });
+  });
+  assert.deepEqual(replayedSeqs, [replayFromSeq + 1, latestSeq]);
 
   const CLIENT_COUNT = 50;
-  const sockets: WebSocket[] = [];
+  const sockets: WebSocket[] = [replayWs];
   const receivedLatest = new Array<boolean>(CLIENT_COUNT).fill(false);
 
   await Promise.all(

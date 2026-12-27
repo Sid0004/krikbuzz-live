@@ -1,19 +1,26 @@
 "use client";
 
+import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   askMatch,
+  controlSimulator,
   fetchChatMessages,
   fetchLeaderboard,
   fetchMatches,
   fetchMe,
   fetchMyPredictions,
+  fetchSimulatorStatus,
+  getWsUrl,
   login,
   postChatMessage,
+  sendReaction,
   signup,
   simulateBall,
   submitPrediction,
-  WS_URL,
+  type ReactionKind,
+  type SimulateBallOptions,
+  type SimulatorStatus,
 } from "@/lib/api";
 import type {
   BallRecord,
@@ -29,6 +36,15 @@ import type {
 
 type WsStatus = "connecting" | "live" | "reconnecting" | "offline";
 type TabKey = "live" | "predict" | "chat" | "ask";
+type MomentKind = "four" | "six" | "wicket" | "fifty" | "century";
+
+const MOMENT_VIDEOS: Record<MomentKind, string> = {
+  four: "/animations/four.webm",
+  six: "/animations/six.webm",
+  wicket: "/animations/wicket.webm",
+  fifty: "/animations/fifty.webm",
+  century: "/animations/century.webm",
+};
 
 interface SpeechRecognitionLike {
   lang: string;
@@ -40,16 +56,24 @@ interface SpeechRecognitionLike {
   stop: () => void;
 }
 
-function ballBadge(b: BallRecord): { label: string; cls: string } {
+function ballBadge(b: BallRecord, isDark: boolean): { label: string; cls: string } {
   if (b.is_wicket) return { label: "W", cls: "bg-[#dc2626] text-white font-bold" };
   if (b.extra_type === "wide") return { label: "Wd", cls: "bg-[#d97706] text-white font-semibold" };
   if (b.extra_type === "no_ball") return { label: "Nb", cls: "bg-[#d97706] text-white font-semibold" };
   if (b.runs_batter === 6) return { label: "6", cls: "bg-[#009270] text-white font-bold" };
   if (b.runs_batter === 4) return { label: "4", cls: "bg-[#0284c7] text-white font-bold" };
   const total = b.runs_batter + b.runs_extras;
+  if (total === 0) {
+    return {
+      label: "0",
+      cls: isDark ? "bg-[#1e293b] text-slate-300" : "bg-[#e5e7eb] text-[#4b5563]",
+    };
+  }
   return {
     label: String(total),
-    cls: total === 0 ? "bg-[#e5e7eb] text-[#4b5563]" : "bg-[#d1d5db] text-[#111827] font-semibold",
+    cls: isDark
+      ? "bg-[#334155] text-white font-semibold"
+      : "bg-[#d1d5db] text-[#111827] font-semibold",
   };
 }
 
@@ -62,6 +86,7 @@ export default function Home() {
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<TabKey>("live");
   const [showScoreTable, setShowScoreTable] = useState(false);
+  const [scorecardInningsIdx, setScorecardInningsIdx] = useState<number>(0);
 
   // Auth state
   const [user, setUser] = useState<User | null>(null);
@@ -73,18 +98,30 @@ export default function Home() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [simulating, setSimulating] = useState(false);
+  const [simOpen, setSimOpen] = useState(true);
+  const [simStatus, setSimStatus] = useState<SimulatorStatus | null>(null);
+  const [wicketType, setWicketType] = useState("caught");
 
   // Predictions & Leaderboard state
   const [myPredictions, setMyPredictions] = useState<PredictionRecord[]>([]);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
-  const [predFeedback, setPredFeedback] = useState<string | null>(null);
+  const [predFeedback, setPredFeedback] = useState<{ text: string; isError: boolean } | null>(null);
   const [predLoading, setPredLoading] = useState(false);
 
-  // Chat state
+  // Chat & live reactions state
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [chatInput, setChatInput] = useState("");
   const [chatError, setChatError] = useState<string | null>(null);
   const [chatSending, setChatSending] = useState(false);
+  const [unreadChat, setUnreadChat] = useState(0);
+  const [floatingReactions, setFloatingReactions] = useState<
+    Array<{ id: string; emoji: string; dir: "l" | "r"; offset: number; delayMs: number }>
+  >([]);
+  const chatListRef = useRef<HTMLDivElement | null>(null);
+  const seenReactionsRef = useRef<Set<string>>(new Set());
+  const activeTabRef = useRef<TabKey>("live");
+  activeTabRef.current = activeTab;
+  const recentScrollRef = useRef<HTMLDivElement | null>(null);
 
   // Ask AI state
   const [askInput, setAskInput] = useState("");
@@ -102,18 +139,28 @@ export default function Home() {
   // Innings Summary (G2) & Broadcast Event Flash
   const [inningsSummary, setInningsSummary] = useState<InningsSummaryItem | null>(null);
   const [eventFlash, setEventFlash] = useState<{
-    kind: "four" | "six" | "wicket";
+    kind: MomentKind;
     title: string;
     sub: string;
+    player: string;
+    scoreLine: string;
   } | null>(null);
   const [scorePopKey, setScorePopKey] = useState(0);
+  const [failedVideos, setFailedVideos] = useState<Partial<Record<MomentKind, boolean>>>({});
+  const failedVideosRef = useRef<Partial<Record<MomentKind, boolean>>>({});
+  failedVideosRef.current = failedVideos;
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const videoRefs = useRef<Partial<Record<MomentKind, HTMLVideoElement | null>>>({});
 
   const lastSeqRef = useRef(0);
+  const cycleRef = useRef(1);
   const matchRef = useRef<MatchSummary | null>(null);
   matchRef.current = match;
+  const tokenRef = useRef<string | null>(null);
+  tokenRef.current = token;
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const unmountedRef = useRef(false);
 
   useEffect(() => {
     const savedTheme = localStorage.getItem("kb_theme");
@@ -151,6 +198,64 @@ export default function Home() {
     }
   }, []);
 
+  useEffect(() => {
+    if (!authMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setAuthMode(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [authMode]);
+
+  const triggerReactionVisual = useCallback((id: string, kind: ReactionKind) => {
+    if (seenReactionsRef.current.has(id)) return;
+    seenReactionsRef.current.add(id);
+    if (seenReactionsRef.current.size > 120) {
+      const first = seenReactionsRef.current.values().next().value;
+      if (first) seenReactionsRef.current.delete(first);
+    }
+
+    const emoji = kind === "confetti" ? "🎉" : "❤️";
+    const baseSeed = id.charCodeAt(id.length - 1) || 7;
+    const spawned = Array.from({ length: 5 }, (_, i) => ({
+      id: `${id}-${i}`,
+      emoji,
+      dir: ((baseSeed + i) % 2 === 0 ? "l" : "r") as "l" | "r",
+      offset: ((baseSeed + i * 5) % 14) - 7,
+      delayMs: i * 95,
+    }));
+
+    setFloatingReactions((prev) => [...prev.slice(-28), ...spawned]);
+    setTimeout(() => {
+      const ids = new Set(spawned.map((s) => s.id));
+      setFloatingReactions((prev) => prev.filter((item) => !ids.has(item.id)));
+    }, 2450);
+  }, []);
+  const triggerReactionRef = useRef(triggerReactionVisual);
+  triggerReactionRef.current = triggerReactionVisual;
+
+  useEffect(() => {
+    if (activeTab === "chat") {
+      setUnreadChat(0);
+      const el = chatListRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+      }
+    }
+  }, [chatMessages.length, activeTab]);
+
+  useEffect(() => {
+    const el = recentScrollRef.current;
+    if (el) {
+      el.scrollTo({ left: el.scrollWidth, behavior: "smooth" });
+    }
+  }, [balls.length]);
+
+  function openAuthDrawer(mode: "login" | "signup" = "login") {
+    setAuthMode(mode);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
   const loadEngagementData = useCallback(async (authToken: string | null) => {
     try {
       const [lbRes, chatRes] = await Promise.all([
@@ -178,7 +283,9 @@ export default function Home() {
         return;
       }
       setMatch(demo);
+      cycleRef.current = demo.cycle ?? 1;
       setScorecard(demo.scorecard);
+      setScorecardInningsIdx(Math.max(0, (demo.scorecard.innings?.length ?? 1) - 1));
       const recent = demo.scorecard.recentBalls ?? [];
       setBalls([...recent].reverse());
       if (recent.length > 0) {
@@ -213,14 +320,25 @@ export default function Home() {
   }, []);
 
   const connectWs = useCallback(() => {
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return;
+    if (unmountedRef.current) return;
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (
+      wsRef.current &&
+      (wsRef.current.readyState === WebSocket.OPEN ||
+        wsRef.current.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
     setWsStatus((prev) => (prev === "connecting" ? "connecting" : "reconnecting"));
 
-    const ws = new WebSocket(`${WS_URL}/ws?matchId=demo&since=${lastSeqRef.current}`);
+    const ws = new WebSocket(`${getWsUrl()}/ws?matchId=demo&since=${lastSeqRef.current}`);
     wsRef.current = ws;
 
     ws.onopen = () => {
-      setWsStatus("live");
+      if (!unmountedRef.current) setWsStatus("live");
     };
 
     ws.onmessage = (event) => {
@@ -228,11 +346,15 @@ export default function Home() {
         const msg = JSON.parse(event.data as string) as {
           type: string;
           seq?: number;
+          cycle?: number;
+          matchStatus?: string;
+          currentInnings?: number;
           ball?: BallRecord;
           scorecard?: MatchScorecard;
           commentary?: string;
           leaderboard?: LeaderboardEntry[];
           message?: ChatMessage;
+          reaction?: { id: string; kind: ReactionKind };
           innings?: number;
           highlights?: string[];
         };
@@ -240,32 +362,144 @@ export default function Home() {
         if (msg.type === "ball" && msg.ball) {
           const b = msg.ball;
           if (b.seq > lastSeqRef.current) lastSeqRef.current = b.seq;
-          setBalls((prev) => {
-            if (prev.some((x) => x.seq === b.seq)) return prev;
-            const next = [b, ...prev].slice(0, 60);
-            if (msg.scorecard) {
-              localStorage.setItem(
-                "kb_offline_snapshot",
-                JSON.stringify({ match: matchRef.current, scorecard: msg.scorecard, balls: next.slice(0, 20) })
-              );
+
+          // Handle new demo cycle reset cleanly
+          if (typeof msg.cycle === "number" && msg.cycle !== cycleRef.current) {
+            cycleRef.current = msg.cycle;
+            setInningsSummary(null);
+            setPredFeedback(null);
+            setBalls([b]);
+            if (tokenRef.current) {
+              void fetchMyPredictions("demo", tokenRef.current)
+                .then((res) => setMyPredictions(res.predictions))
+                .catch(() => {});
             }
-            return next;
-          });
+          } else {
+            setBalls((prev) => {
+              if (prev.some((x) => x.seq === b.seq)) return prev;
+              const next = [b, ...prev].slice(0, 60);
+              if (msg.scorecard) {
+                localStorage.setItem(
+                  "kb_offline_snapshot",
+                  JSON.stringify({
+                    match: matchRef.current,
+                    scorecard: msg.scorecard,
+                    balls: next.slice(0, 20),
+                  })
+                );
+              }
+              return next;
+            });
+          }
+
+          if (msg.matchStatus || msg.currentInnings || msg.cycle) {
+            setMatch((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    status: msg.matchStatus ?? prev.status,
+                    current_innings: msg.currentInnings ?? prev.current_innings,
+                    cycle: msg.cycle ?? prev.cycle,
+                  }
+                : prev
+            );
+          }
+
           if (msg.scorecard) {
             setScorecard(msg.scorecard);
             setScorePopKey((k) => k + 1);
+            if (msg.scorecard.innings.length > 0) {
+              setScorecardInningsIdx(msg.scorecard.innings.length - 1);
+            }
           }
-          if (b.is_wicket || b.runs_batter === 6 || b.runs_batter === 4) {
+
+          const batterAfter = msg.scorecard?.current.batters?.find(
+            (bat) => bat.name === b.batsman
+          );
+          const batterRunsNow = batterAfter?.runs ?? 0;
+          const batterRunsBefore = batterRunsNow - b.runs_batter;
+          const crossedCentury =
+            !b.is_wicket &&
+            b.runs_batter > 0 &&
+            batterRunsNow >= 100 &&
+            batterRunsBefore < 100;
+          const crossedFifty =
+            !b.is_wicket &&
+            b.runs_batter > 0 &&
+            batterRunsNow >= 50 &&
+            batterRunsBefore < 50;
+
+          if (crossedCentury || crossedFifty || b.is_wicket || b.runs_batter === 6 || b.runs_batter === 4) {
             if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+            const curMatch = matchRef.current;
+            const teamCode =
+              b.innings === 2 ? curMatch?.team_b ?? "AUS" : curMatch?.team_a ?? "IND";
+            const sc = msg.scorecard?.current;
+            const scoreLine = sc
+              ? `${teamCode} ${sc.runs}/${sc.wickets} • ${sc.overs} ov`
+              : teamCode;
+            const kind: MomentKind = crossedCentury
+              ? "century"
+              : crossedFifty
+              ? "fifty"
+              : b.is_wicket
+              ? "wicket"
+              : b.runs_batter === 6
+              ? "six"
+              : "four";
+
             setEventFlash(
-              b.is_wicket
-                ? { kind: "wicket", title: "WICKET!", sub: `${b.batsman} (${b.wicket_type ?? "out"})` }
-                : b.runs_batter === 6
-                ? { kind: "six", title: "SIX!", sub: `${b.batsman} clears the ropes` }
-                : { kind: "four", title: "FOUR!", sub: `${b.batsman} finds the boundary` }
+              kind === "century"
+                ? {
+                    kind: "century",
+                    title: "CENTURY",
+                    sub: `${b.batsman} (${batterRunsNow} runs)`,
+                    player: `${b.batsman} (${batterRunsNow})`,
+                    scoreLine,
+                  }
+                : kind === "fifty"
+                ? {
+                    kind: "fifty",
+                    title: "FIFTY",
+                    sub: `${b.batsman} (${batterRunsNow} runs)`,
+                    player: `${b.batsman} (${batterRunsNow})`,
+                    scoreLine,
+                  }
+                : kind === "wicket"
+                ? {
+                    kind: "wicket",
+                    title: "WICKET",
+                    sub: `${b.batsman} (${b.wicket_type ?? "out"})`,
+                    player: `${b.batsman}${b.wicket_type ? ` (${b.wicket_type})` : ""}`,
+                    scoreLine,
+                  }
+                : kind === "six"
+                ? {
+                    kind: "six",
+                    title: "SIX",
+                    sub: `${b.batsman} • Over the boundary`,
+                    player: b.batsman,
+                    scoreLine,
+                  }
+                : {
+                    kind: "four",
+                    title: "FOUR",
+                    sub: `${b.batsman} • Boundary`,
+                    player: b.batsman,
+                    scoreLine,
+                  }
             );
-            flashTimerRef.current = setTimeout(() => setEventFlash(null), 2200);
+
+            const vid = videoRefs.current[kind];
+            if (vid && !failedVideosRef.current[kind]) {
+              vid.currentTime = 0;
+              vid.playbackRate = 1.4;
+              void vid.play().catch(() => {});
+            }
+
+            flashTimerRef.current = setTimeout(() => setEventFlash(null), 2500);
           }
+
           if (
             b.is_wicket &&
             alertsEnabledRef.current &&
@@ -273,7 +507,9 @@ export default function Home() {
             Notification.permission === "granted"
           ) {
             new Notification(`WICKET! ${b.batsman} (${b.wicket_type ?? "out"})`, {
-              body: `${b.bowler} strikes! Score: ${msg.scorecard?.current.runs ?? ""}/${msg.scorecard?.current.wickets ?? ""}`,
+              body: `${b.bowler} strikes! Score: ${msg.scorecard?.current.runs ?? ""}/${
+                msg.scorecard?.current.wickets ?? ""
+              }`,
             });
           }
         } else if (msg.type === "commentary" && typeof msg.seq === "number" && msg.commentary) {
@@ -282,13 +518,48 @@ export default function Home() {
           );
         } else if (msg.type === "leaderboard" && msg.leaderboard) {
           setLeaderboard(msg.leaderboard);
+          if (tokenRef.current) {
+            void fetchMyPredictions("demo", tokenRef.current)
+              .then((res) => setMyPredictions(res.predictions))
+              .catch(() => {});
+          }
         } else if (msg.type === "chat" && msg.message) {
           setChatMessages((prev) => {
             if (prev.some((m) => m.id === msg.message!.id)) return prev;
             return [...prev, msg.message!].slice(-50);
           });
+          if (activeTabRef.current !== "chat") {
+            setUnreadChat((c) => Math.min(99, c + 1));
+          }
         } else if (msg.type === "innings_summary" && msg.innings && msg.highlights) {
           setInningsSummary({ innings: msg.innings, highlights: msg.highlights });
+        } else if (msg.type === "chat_cleared") {
+          setChatMessages([]);
+          setUnreadChat(0);
+        } else if (msg.type === "reaction" && msg.reaction?.id && msg.reaction?.kind) {
+          triggerReactionRef.current(msg.reaction.id, msg.reaction.kind);
+        } else if (msg.type === "match_reset" && msg.scorecard) {
+          if (typeof msg.cycle === "number") cycleRef.current = msg.cycle;
+          setBalls([]);
+          setInningsSummary(null);
+          setPredFeedback(null);
+          setScorecard(msg.scorecard);
+          setScorecardInningsIdx(0);
+          setMatch((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: "live",
+                  current_innings: 1,
+                  cycle: msg.cycle ?? prev.cycle,
+                }
+              : prev
+          );
+          if (tokenRef.current) {
+            void fetchMyPredictions("demo", tokenRef.current)
+              .then((res) => setMyPredictions(res.predictions))
+              .catch(() => {});
+          }
         }
       } catch {
         // ignore malformed frames
@@ -296,7 +567,8 @@ export default function Home() {
     };
 
     ws.onclose = () => {
-      setWsStatus("reconnecting");
+      if (unmountedRef.current) return;
+      setWsStatus(navigator.onLine ? "reconnecting" : "offline");
       reconnectTimerRef.current = setTimeout(() => {
         connectWs();
       }, 1500);
@@ -308,18 +580,34 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
+    unmountedRef.current = false;
     void loadInitialMatch().then(() => {
       connectWs();
     });
+    const onOnline = () => connectWs();
+    const onOffline = () => setWsStatus("offline");
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
     return () => {
+      unmountedRef.current = true;
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
       wsRef.current?.close();
     };
   }, [loadInitialMatch, connectWs]);
 
   useEffect(() => {
     void loadEngagementData(token);
-  }, [token, loadEngagementData]);
+    if (token && user?.role === "admin") {
+      void fetchSimulatorStatus("demo", token)
+        .then(({ simulator }) => setSimStatus(simulator))
+        .catch(() => {});
+    } else {
+      setSimStatus(null);
+    }
+  }, [token, user?.role, loadEngagementData]);
 
   async function handleAuthSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -362,20 +650,24 @@ export default function Home() {
     }
   }
 
-  function handleLogout() {
+  async function handleLogout() {
+    if (token && user?.role === "admin") {
+      await controlSimulator("demo", token, { paused: false }).catch(() => {});
+    }
     setToken(null);
     setUser(null);
+    setSimStatus(null);
     setMyPredictions([]);
     localStorage.removeItem("kb_token");
     localStorage.removeItem("kb_user");
   }
 
-  async function handleSimulate() {
+  async function handleSimulate(options?: SimulateBallOptions) {
     if (!token) return;
     setSimulating(true);
     setError(null);
     try {
-      await simulateBall("demo", token);
+      await simulateBall("demo", token, options);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Simulate failed");
     } finally {
@@ -383,13 +675,53 @@ export default function Home() {
     }
   }
 
+  async function handleSimulatorControl(payload: {
+    paused?: boolean;
+    intervalMs?: number;
+    action?: "complete_over" | "reset" | "clear_chat";
+  }) {
+    if (!token) return;
+    setSimulating(true);
+    setError(null);
+    try {
+      const res = await controlSimulator("demo", token, payload);
+      setSimStatus(res.simulator);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Simulator control failed");
+    } finally {
+      setSimulating(false);
+    }
+  }
+
+  const totalOvers = match?.total_overs ?? 5;
   const current = scorecard?.current;
   const inn1 = scorecard?.innings?.[0];
+  const inn2 = scorecard?.innings?.[1];
   const currentInningsNum = current?.innings ?? 1;
-  const currentOverStarted = Math.floor((current?.legalBalls ?? 0) / 6) + 1;
-  const nextPredictOver = Math.min(match?.total_overs ?? 5, currentOverStarted + 1);
+  const currentLegalBalls = current?.legalBalls ?? 0;
+  const currentOverStarted = Math.floor(currentLegalBalls / 6) + 1;
+
+  // Determine next predictable (innings, over)
+  let predictInnings = currentInningsNum;
+  let predictOver = 1;
+  let canPredict = true;
+  if (match?.status === "completed") {
+    canPredict = false;
+  } else if (currentLegalBalls === 0 && (currentInningsNum === 1 || (inn2?.runs ?? 0) === 0)) {
+    predictInnings = currentInningsNum;
+    predictOver = 1;
+  } else if (currentOverStarted < totalOvers) {
+    predictInnings = currentInningsNum;
+    predictOver = currentOverStarted + 1;
+  } else if (currentInningsNum === 1) {
+    predictInnings = 2;
+    predictOver = 1;
+  } else {
+    canPredict = false;
+  }
+
   const alreadyPredictedNext = myPredictions.some(
-    (p) => p.innings === currentInningsNum && p.over === nextPredictOver
+    (p) => p.innings === predictInnings && p.over === predictOver
   );
   const currentInningsRecentBalls = (scorecard?.recentBalls ?? []).filter(
     (b) => b.innings === currentInningsNum
@@ -398,13 +730,30 @@ export default function Home() {
   const nonStrikerStats = current?.batters?.find((b) => b.name === scorecard?.nonStriker);
   const bowlerStats = current?.bowlers?.find((b) => b.name === scorecard?.currentBowler);
   const battingTeam = currentInningsNum === 2 ? match?.team_b ?? "AUS" : match?.team_a ?? "IND";
+  const teamA = match?.team_a ?? "IND";
+  const teamB = match?.team_b ?? "AUS";
   const targetRuns = currentInningsNum === 2 && inn1 ? inn1.runs + 1 : null;
-  const ballsRemaining = Math.max(0, (match?.total_overs ?? 5) * 6 - (current?.legalBalls ?? 0));
+  const ballsRemaining = Math.max(0, totalOvers * 6 - currentLegalBalls);
   const runsNeeded = targetRuns !== null ? Math.max(0, targetRuns - (current?.runs ?? 0)) : null;
+  const reqRunRate =
+    runsNeeded !== null && ballsRemaining > 0
+      ? (runsNeeded / (ballsRemaining / 6)).toFixed(2)
+      : null;
+
+  let matchResultText: string | null = null;
+  if (match?.status === "completed" && inn1 && inn2) {
+    if (inn2.runs > inn1.runs) {
+      matchResultText = `${teamB} won by ${Math.max(1, 10 - inn2.wickets)} wicket(s)`;
+    } else if (inn1.runs > inn2.runs) {
+      matchResultText = `${teamA} won by ${inn1.runs - inn2.runs} run(s)`;
+    } else {
+      matchResultText = "Match Tied!";
+    }
+  }
 
   async function handlePredict(bucket: PredictionBucket) {
     if (!token) {
-      setAuthMode("login");
+      openAuthDrawer("login");
       return;
     }
     setPredLoading(true);
@@ -413,30 +762,48 @@ export default function Home() {
       const { prediction } = await submitPrediction(
         "demo",
         token,
-        currentInningsNum,
-        nextPredictOver,
+        predictInnings,
+        predictOver,
         bucket
       );
       setMyPredictions((prev) => [prediction, ...prev]);
-      setPredFeedback(`Locked in ${bucket} runs for Innings ${currentInningsNum}, Over ${nextPredictOver}!`);
+      setPredFeedback({
+        text: `Locked in ${bucket} runs for Innings ${predictInnings}, Over ${predictOver}!`,
+        isError: false,
+      });
     } catch (err) {
-      setPredFeedback(err instanceof Error ? err.message : "Prediction failed");
+      setPredFeedback({
+        text: err instanceof Error ? err.message : "Prediction failed",
+        isError: true,
+      });
     } finally {
       setPredLoading(false);
+    }
+  }
+
+  async function handleReactionTap(kind: ReactionKind) {
+    const localId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    triggerReactionVisual(localId, kind);
+    try {
+      const { reaction } = await sendReaction("demo", kind);
+      seenReactionsRef.current.add(reaction.id);
+    } catch {
+      // ignore reaction rate-limit error silently to keep tapping smooth
     }
   }
 
   async function handleSendChat(e: React.FormEvent) {
     e.preventDefault();
     if (!token) {
-      setAuthMode("login");
+      openAuthDrawer("login");
       return;
     }
-    if (!chatInput.trim()) return;
+    const text = chatInput.trim();
+    if (!text) return;
     setChatSending(true);
     setChatError(null);
     try {
-      await postChatMessage("demo", token, chatInput.trim());
+      await postChatMessage("demo", token, text);
       setChatInput("");
     } catch (err) {
       setChatError(err instanceof Error ? err.message : "Failed to send");
@@ -522,20 +889,39 @@ export default function Home() {
     }
   }
 
+  function handleTabKeyDown(e: React.KeyboardEvent, keys: readonly TabKey[], currentKey: TabKey) {
+    const idx = keys.indexOf(currentKey);
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      setActiveTab(keys[(idx + 1) % keys.length]!);
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      setActiveTab(keys[(idx - 1 + keys.length) % keys.length]!);
+    }
+  }
+
   const isDark = theme === "dark";
   const pageBg = isDark ? "bg-[#0b0e14] text-[#f8fafc]" : "bg-[#f4f6f9] text-[#0f172a]";
   const cardCls = isDark
-    ? "rounded-lg border border-[#232b3b] bg-[#131822] shadow-xs"
-    : "rounded-lg border border-[#e2e8f0] bg-white shadow-xs";
+    ? "rounded-lg border border-[#232b3b] bg-[#131822] text-[#f8fafc] shadow-xs"
+    : "rounded-lg border border-[#e2e8f0] bg-white text-[#0f172a] shadow-xs";
+  const subSurface = isDark
+    ? "border-[#232b3b] bg-[#0b0e14] text-[#f1f5f9]"
+    : "border-[#e5e7eb] bg-[#f9fafb] text-[#111827]";
   const mutedText = isDark ? "text-slate-400" : "text-[#64748b]";
+  const secondaryText = isDark ? "text-slate-300" : "text-[#374151]";
   const borderCol = isDark ? "border-[#232b3b]" : "border-[#e2e8f0]";
+  const divideCol = isDark ? "divide-[#1e293b]" : "divide-[#f3f4f6]";
   const inputCls = isDark
-    ? "rounded-md border border-[#232b3b] bg-[#0b0e14] text-[#f8fafc] outline-none focus:border-[#2563eb]"
-    : "rounded-md border border-[#cbd5e1] bg-white text-[#0f172a] outline-none focus:border-[#2563eb]";
+    ? "rounded-md border border-[#2d3748] bg-[#0b0e14] text-[#f8fafc] placeholder:text-slate-500 outline-none focus:border-[#3b82f6] focus-visible:ring-2 focus-visible:ring-[#3b82f6]/40"
+    : "rounded-md border border-[#cbd5e1] bg-white text-[#0f172a] placeholder:text-slate-400 outline-none focus:border-[#2563eb] focus-visible:ring-2 focus-visible:ring-[#2563eb]/30";
+
+  const activeScorecardInnings =
+    scorecard?.innings?.[scorecardInningsIdx] ?? scorecard?.current ?? null;
 
   return (
-    <div className={`min-h-screen pb-16 transition-colors ${pageBg}`}>
-      {/* Clean Light/Dark Header */}
+    <div className={`min-h-screen pb-3 transition-colors ${pageBg}`}>
+      {/* Header */}
       <header
         className={`sticky top-0 z-30 border-b transition-colors ${
           isDark
@@ -543,33 +929,41 @@ export default function Home() {
             : "border-[#e2e8f0] bg-white text-[#0f172a]"
         }`}
       >
-        <div className="relative mx-auto flex h-14 w-full items-center justify-between px-3 sm:px-6 lg:px-8">
+        <div className="relative mx-auto flex h-14 w-full max-w-6xl items-center justify-between px-3 sm:px-6 lg:px-8">
           <div className="flex items-center gap-2">
             <div className="flex h-10 w-32 items-center overflow-hidden">
-              <img
+              <Image
                 src="/logo.svg"
                 alt="Krikbuzz"
+                width={128}
+                height={40}
+                priority
                 className={`-ml-4 h-10 w-auto origin-left scale-[1.85] object-contain ${
                   isDark ? "invert" : ""
                 }`}
               />
             </div>
             {wsStatus !== "live" && (
-              <span
-                className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
+              <button
+                type="button"
+                onClick={connectWs}
+                title="Click to reconnect live stream"
+                className={`inline-flex items-center rounded-md px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
                   wsStatus === "offline"
                     ? isDark
                       ? "bg-white/10 text-slate-300"
-                      : "bg-slate-100 text-slate-600"
+                      : "bg-slate-100 text-slate-700"
+                    : isDark
+                    ? "bg-amber-500/20 text-amber-300"
                     : "bg-amber-100 text-amber-800"
                 }`}
               >
                 {wsStatus === "offline"
-                  ? "OFFLINE"
+                  ? "OFFLINE • RETRY"
                   : wsStatus === "connecting"
                   ? "CONNECTING"
                   : "RECONNECTING"}
-              </span>
+              </button>
             )}
           </div>
 
@@ -582,7 +976,7 @@ export default function Home() {
                   ? "Offline (cached)"
                   : "Reconnecting..."
               }
-              aria-label={wsStatus}
+              aria-label={`Stream status: ${wsStatus}`}
               className={`inline-flex h-8 w-8 items-center justify-center rounded-lg ${
                 wsStatus === "live"
                   ? "text-[#10b981]"
@@ -591,7 +985,17 @@ export default function Home() {
                   : "text-amber-500"
               }`}
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
                 <path d="M5 12.55a11 11 0 0 1 14.08 0" />
                 <path d="M1.42 9a16 16 0 0 1 21.16 0" />
                 <path d="M8.53 16.11a6 6 0 0 1 6.95 0" />
@@ -617,7 +1021,7 @@ export default function Home() {
               title="Toggle wicket push notifications"
               className={`hidden sm:inline-flex h-8 items-center whitespace-nowrap rounded-lg border px-3 text-xs font-medium transition ${
                 alertsEnabled
-                  ? "border-[#10b981]/50 bg-[#10b981]/15 text-[#059669]"
+                  ? "border-[#10b981]/50 bg-[#10b981]/15 text-[#10b981]"
                   : isDark
                   ? "border-white/15 bg-white/5 text-slate-200 hover:bg-white/10"
                   : "border-[#e2e8f0] bg-[#f8fafc] text-[#334155] hover:bg-[#f1f5f9]"
@@ -638,6 +1042,7 @@ export default function Home() {
                   </span>
                 </span>
                 <button
+                  type="button"
                   onClick={handleLogout}
                   className={`inline-flex h-8 items-center whitespace-nowrap rounded-lg border px-3 text-xs font-medium ${
                     isDark
@@ -650,8 +1055,9 @@ export default function Home() {
               </>
             ) : (
               <button
-                onClick={() => setAuthMode(authMode ? null : "login")}
-                className="inline-flex h-8 items-center whitespace-nowrap rounded-lg bg-[#2563eb] px-3 text-xs font-bold text-white hover:bg-[#1d4ed8]"
+                type="button"
+                onClick={() => (authMode ? setAuthMode(null) : openAuthDrawer("login"))}
+                className="inline-flex h-8 items-center whitespace-nowrap rounded-lg bg-[#2563eb] px-3 text-xs font-bold text-white transition active:scale-[0.97] hover:bg-[#1d4ed8]"
               >
                 Sign In
               </button>
@@ -660,6 +1066,7 @@ export default function Home() {
               type="button"
               onClick={() => setMobileMenuOpen((v) => !v)}
               aria-label="Toggle settings menu"
+              aria-expanded={mobileMenuOpen}
               className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border text-xs font-bold sm:hidden ${
                 isDark
                   ? "border-white/15 bg-white/5 text-slate-200 hover:bg-white/10"
@@ -670,7 +1077,6 @@ export default function Home() {
             </button>
           </div>
 
-          {/* Floating Overlay Menu (never shifts header height) */}
           {mobileMenuOpen && (
             <>
               <div
@@ -722,7 +1128,7 @@ export default function Home() {
                   <span
                     className={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${
                       alertsEnabled
-                        ? "bg-[#10b981]/20 text-[#059669]"
+                        ? "bg-[#10b981]/20 text-[#10b981]"
                         : isDark
                         ? "bg-white/10 text-slate-300"
                         : "bg-slate-100 text-slate-600"
@@ -752,80 +1158,132 @@ export default function Home() {
             ).map(([key, label]) => (
               <button
                 key={key}
+                type="button"
                 role="tab"
+                id={`mobile-tab-${key}`}
                 aria-selected={activeTab === key}
+                aria-controls={`panel-${key}`}
+                onKeyDown={(e) => handleTabKeyDown(e, ["live", "predict", "chat", "ask"], key)}
                 onClick={() => setActiveTab(key)}
-                className={`border-b-3 py-2 text-xs font-bold transition ${
+                className={`border-b-3 py-2 text-xs font-bold transition active:scale-[0.98] ${
                   activeTab === key
-                    ? "border-[#2563eb] text-[#2563eb]"
+                    ? "border-[#2563eb] text-[#3b82f6]"
                     : `border-transparent ${mutedText}`
                 }`}
               >
-                {label}
+                <span className="inline-flex items-center gap-1">
+                  {label}
+                  {key === "chat" && unreadChat > 0 && (
+                    <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#10b981] px-1 text-[10px] font-bold text-white">
+                      {unreadChat}
+                    </span>
+                  )}
+                </span>
               </button>
             ))}
           </nav>
         </div>
       </header>
 
-      <main className="mx-auto flex w-full flex-col gap-3 px-3 py-3 sm:px-6 lg:px-8">
+      <main className="mx-auto flex w-full max-w-6xl flex-col gap-3 px-3 py-3 sm:px-6 lg:px-8">
         {/* Auth Drawer */}
         {authMode && !user && (
-          <section className="rounded-lg border border-[#e5e7eb] bg-white p-4 shadow-xs">
-            <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-sm font-bold text-[#111827]">
+          <section
+            aria-label="Authentication"
+            className={`p-4 ${cardCls}`}
+          >
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-bold">
                 {authMode === "login" ? "Sign in to Krikbuzz" : "Create Fan Account"}
               </h2>
-              <div className="flex gap-2 text-xs">
+              <div className="flex items-center gap-2 text-xs">
                 <button
                   type="button"
                   onClick={() => quickLogin("fan@krikbuzz.live", "fan123")}
-                  className="rounded bg-[#f3f4f6] px-2.5 py-1 font-medium text-[#374151] hover:bg-[#e5e7eb]"
+                  className={`rounded px-2.5 py-1 font-medium ${
+                    isDark
+                      ? "bg-white/10 text-slate-200 hover:bg-white/15"
+                      : "bg-[#f3f4f6] text-[#374151] hover:bg-[#e5e7eb]"
+                  }`}
                 >
                   Demo Fan
                 </button>
                 <button
                   type="button"
                   onClick={() => quickLogin("admin@krikbuzz.live", "admin123")}
-                  className="rounded bg-[#fef3c7] px-2.5 py-1 font-medium text-[#92400e] hover:bg-[#fde68a]"
+                  className={`rounded px-2.5 py-1 font-medium ${
+                    isDark
+                      ? "bg-amber-500/20 text-amber-300 hover:bg-amber-500/30"
+                      : "bg-[#fef3c7] text-[#92400e] hover:bg-[#fde68a]"
+                  }`}
                 >
                   Demo Admin
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAuthMode(null)}
+                  aria-label="Close sign in drawer"
+                  className={`rounded px-2 py-1 text-xs font-bold ${mutedText} hover:opacity-80`}
+                >
+                  ✕
                 </button>
               </div>
             </div>
             <form onSubmit={handleAuthSubmit} className="flex flex-col gap-2.5">
               {authMode === "signup" && (
-                <input
-                  type="text"
-                  placeholder="Your name"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  required
-                  className="rounded-md border border-[#d1d5db] bg-white px-3 py-2 text-sm outline-none focus:border-[#009270]"
-                />
+                <div>
+                  <label htmlFor="auth-name" className="sr-only">
+                    Your name
+                  </label>
+                  <input
+                    id="auth-name"
+                    type="text"
+                    placeholder="Your name"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    required
+                    className={`w-full px-3 py-2 text-sm ${inputCls}`}
+                  />
+                </div>
               )}
-              <input
-                type="email"
-                placeholder="Email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                required
-                className="rounded-md border border-[#d1d5db] bg-white px-3 py-2 text-sm outline-none focus:border-[#009270]"
-              />
-              <input
-                type="password"
-                placeholder="Password (min 6 chars)"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                required
-                className="rounded-md border border-[#d1d5db] bg-white px-3 py-2 text-sm outline-none focus:border-[#009270]"
-              />
-              {authError && <p className="text-xs font-medium text-[#dc2626]">{authError}</p>}
+              <div>
+                <label htmlFor="auth-email" className="sr-only">
+                  Email
+                </label>
+                <input
+                  id="auth-email"
+                  type="email"
+                  placeholder="Email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  required
+                  className={`w-full px-3 py-2 text-sm ${inputCls}`}
+                />
+              </div>
+              <div>
+                <label htmlFor="auth-password" className="sr-only">
+                  Password
+                </label>
+                <input
+                  id="auth-password"
+                  type="password"
+                  placeholder="Password (min 6 chars)"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  required
+                  className={`w-full px-3 py-2 text-sm ${inputCls}`}
+                />
+              </div>
+              {authError && (
+                <p role="alert" className="text-xs font-medium text-[#ef4444]">
+                  {authError}
+                </p>
+              )}
               <div className="flex items-center justify-between pt-1">
                 <button
                   type="button"
                   onClick={() => setAuthMode(authMode === "login" ? "signup" : "login")}
-                  className="text-xs font-medium text-[#0284c7] hover:underline"
+                  className="text-xs font-medium text-[#3b82f6] hover:underline"
                 >
                   {authMode === "login" ? "Need an account? Sign up" : "Have an account? Sign in"}
                 </button>
@@ -842,262 +1300,423 @@ export default function Home() {
         )}
 
         {error && (
-          <div className="rounded-lg border border-[#fecaca] bg-[#fef2f2] px-4 py-2.5 text-xs font-medium text-[#b91c1c]">
-            {error}
+          <div
+            role="alert"
+            className={`flex items-center justify-between gap-2 rounded-lg border px-4 py-2.5 text-xs font-medium ${
+              isDark
+                ? "border-red-500/30 bg-red-950/40 text-red-300"
+                : "border-[#fecaca] bg-[#fef2f2] text-[#b91c1c]"
+            }`}
+          >
+            <span>{error}</span>
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              aria-label="Dismiss error"
+              className="font-bold opacity-75 hover:opacity-100"
+            >
+              ✕
+            </button>
           </div>
         )}
 
         {/* Scoreboard Card */}
-        <section
-          aria-live="polite"
-          className={`transition-all duration-300 ${cardCls} ${
-            eventFlash?.kind === "wicket"
-              ? "ring-2 ring-[#dc2626]"
-              : eventFlash?.kind === "six"
-              ? "ring-2 ring-[#10b981]"
-              : eventFlash?.kind === "four"
-              ? "ring-2 ring-[#0284c7]"
-              : ""
-          }`}
-        >
-          <div className="p-4">
-          {loading ? (
-            <div className="animate-pulse space-y-3">
-              <div className="h-4 w-48 rounded bg-[#e5e7eb]" />
-              <div className="h-9 w-36 rounded bg-[#e5e7eb]" />
-              <div className="h-4 w-64 rounded bg-[#e5e7eb]" />
+        <section aria-live="polite" className={`relative overflow-hidden ${cardCls}`}>
+          {/* Preloaded Dropmotion WebM Moment Overlays (bottom blank strap cropped, 0px layout shift) */}
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-[#090d14]/80 px-3 backdrop-blur-[2px] transition-opacity duration-200 ${
+              eventFlash && !failedVideos[eventFlash.kind] ? "opacity-100" : "opacity-0"
+            }`}
+          >
+            {/* Cropped 16:9 viewport showing top 73% of animation (hides blank bottom stub) */}
+            <div
+              className="relative w-full max-w-[430px] overflow-hidden"
+              style={{ aspectRatio: "16 / 6.55" }}
+            >
+              {(Object.entries(MOMENT_VIDEOS) as Array<[MomentKind, string]>).map(
+                ([kind, src]) => (
+                  <video
+                    key={kind}
+                    ref={(el) => {
+                      videoRefs.current[kind] = el;
+                    }}
+                    src={src}
+                    preload="auto"
+                    muted
+                    playsInline
+                    onError={() =>
+                      setFailedVideos((prev) => ({ ...prev, [kind]: true }))
+                    }
+                    className={`absolute left-0 top-0 block aspect-video w-full transition-opacity duration-150 ${
+                      eventFlash?.kind === kind ? "opacity-100" : "opacity-0"
+                    }`}
+                  />
+                )
+              )}
             </div>
-          ) : (
-            <>
-              <div className="flex items-center justify-between gap-2 text-xs text-[#6b7280]">
-                <span className="hidden lg:inline font-semibold text-[#374151]">
-                  {match?.title ?? "India vs Australia — T20 Live Demo"}
+
+            {eventFlash && !failedVideos[eventFlash.kind] && (
+              <div className="kb-slide-in flex max-w-[94%] items-center overflow-hidden rounded-full border border-white/15 bg-[#111827]/95 shadow-lg">
+                <span
+                  className={`ml-2.5 inline-block h-2 w-2 shrink-0 rounded-full ${
+                    eventFlash.kind === "wicket"
+                      ? "bg-[#ef4444]"
+                      : eventFlash.kind === "six"
+                      ? "bg-[#ec4899]"
+                      : eventFlash.kind === "four"
+                      ? "bg-[#38bdf8]"
+                      : "bg-[#f59e0b]"
+                  }`}
+                />
+                <span className="truncate px-2.5 py-1.5 text-xs font-bold text-white">
+                  {eventFlash.player}
                 </span>
-                <span className="font-semibold text-[#dc2626] lg:hidden">
-                  {currentInningsNum === 2 && inn1
-                    ? `${battingTeam} need ${runsNeeded} runs in ${ballsRemaining} balls`
-                    : `Innings ${currentInningsNum} of ${match?.total_overs ?? 5} overs`}
-                </span>
-                <span className="shrink-0 whitespace-nowrap rounded bg-[#f3f4f6] px-2 py-0.5 text-[11px] font-semibold text-[#374151]">
-                  {wsStatus === "live" && <span className="mr-1 font-bold text-[#dc2626]">LIVE •</span>}
-                  Inn {currentInningsNum} • {match?.total_overs ?? 5} Ov
+                <span className="shrink-0 bg-[#064e3b] px-3 py-1.5 font-mono text-[11px] font-bold text-white">
+                  {eventFlash.scoreLine}
                 </span>
               </div>
+            )}
+          </div>
 
-              {currentInningsNum === 2 && inn1 && (
-                <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs">
-                  <span className="font-semibold text-[#4b5563]">
-                    {match?.team_a ?? "IND"} {inn1.runs}/{inn1.wickets} ({inn1.overs})
+          <div className="p-4">
+            {loading ? (
+              <div className="animate-pulse space-y-3">
+                <div className={`h-4 w-48 rounded ${isDark ? "bg-white/10" : "bg-[#e5e7eb]"}`} />
+                <div className={`h-9 w-36 rounded ${isDark ? "bg-white/10" : "bg-[#e5e7eb]"}`} />
+                <div className={`h-4 w-64 rounded ${isDark ? "bg-white/10" : "bg-[#e5e7eb]"}`} />
+              </div>
+            ) : (
+              <>
+                <div className={`relative flex h-7 items-center justify-between gap-2 text-xs ${mutedText}`}>
+                  <span className={`hidden lg:inline truncate font-semibold ${secondaryText}`}>
+                    {match?.title ?? "India vs Australia — T20 Live Demo"}
                   </span>
-                  <span className="hidden lg:inline font-semibold text-[#dc2626]">
-                    • {battingTeam} need {runsNeeded} off {ballsRemaining} balls
-                  </span>
-                </div>
-              )}
-
-              <div className="mt-2 flex items-baseline justify-between">
-                <div className="flex items-baseline gap-2">
-                  <span className={`text-sm font-bold uppercase tracking-wide ${mutedText}`}>
-                    {battingTeam}
+                  <span className="truncate font-semibold text-[#ef4444] lg:hidden">
+                    {matchResultText
+                      ? matchResultText
+                      : currentInningsNum === 2 && inn1
+                      ? `${battingTeam} need ${runsNeeded} in ${ballsRemaining}b${reqRunRate ? ` • RRR ${reqRunRate}` : ""}`
+                      : `Innings ${currentInningsNum} of ${totalOvers} overs`}
                   </span>
                   <span
-                    key={scorePopKey}
-                    className="kb-score-pop inline-block font-mono text-3xl font-extrabold tracking-tight tabular-nums"
+                    className={`shrink-0 whitespace-nowrap rounded px-2 py-0.5 text-[11px] font-semibold ${
+                      isDark ? "bg-white/10 text-slate-200" : "bg-[#f3f4f6] text-[#374151]"
+                    }`}
                   >
-                    {current?.runs ?? 0}-{current?.wickets ?? 0}
+                    {match?.status === "completed" ? (
+                      <span className="mr-1 font-bold text-[#10b981]">FINAL •</span>
+                    ) : wsStatus === "live" ? (
+                      <span className="mr-1 font-bold text-[#ef4444]">LIVE •</span>
+                    ) : null}
+                    Inn {currentInningsNum} • {totalOvers} Ov
                   </span>
-                  <span className={`font-mono text-base tabular-nums ${mutedText}`}>
-                    ({current?.overs ?? "0.0"})
-                  </span>
-                </div>
-                <div className="flex items-center gap-3">
-                  {eventFlash && (
-                    <div className="kb-slide-in flex items-center gap-1.5">
-                      {eventFlash.kind === "wicket" ? (
-                        <svg width="32" height="26" viewBox="0 0 32 26" aria-hidden="true">
-                          <line x1="8" y1="6" x2="8" y2="24" stroke="#dc2626" strokeWidth="2.2" strokeLinecap="round" />
-                          <line x1="15" y1="6" x2="15" y2="24" stroke="#dc2626" strokeWidth="2.2" strokeLinecap="round" />
-                          <line
-                            x1="22"
-                            y1="6"
-                            x2="22"
-                            y2="24"
-                            stroke="#dc2626"
-                            strokeWidth="2.2"
-                            strokeLinecap="round"
-                            className="kb-stump-hit"
-                          />
-                          <line x1="7" y1="5" x2="15" y2="5" stroke="#f59e0b" strokeWidth="2" strokeLinecap="round" />
-                        </svg>
-                      ) : (
-                        <svg width="46" height="24" viewBox="0 0 46 24" aria-hidden="true">
-                          <path
-                            d="M 4 20 Q 22 2 40 14"
-                            fill="none"
-                            stroke={eventFlash.kind === "six" ? "#10b981" : "#0284c7"}
-                            strokeWidth="2.2"
-                            strokeLinecap="round"
-                            className="kb-arc-draw"
-                          />
-                          <circle
-                            cx="40"
-                            cy="14"
-                            r="3.2"
-                            fill={eventFlash.kind === "six" ? "#10b981" : "#0284c7"}
-                          />
-                        </svg>
-                      )}
-                      <span
-                        className={`text-xs font-extrabold uppercase tracking-wider ${
-                          eventFlash.kind === "wicket"
-                            ? "text-[#dc2626]"
-                            : eventFlash.kind === "six"
-                            ? "text-[#10b981]"
-                            : "text-[#0284c7]"
-                        }`}
-                      >
-                        {eventFlash.kind === "wicket" ? "OUT" : eventFlash.kind === "six" ? "SIX" : "FOUR"}
+
+                  {/* Fallback Fixed-height Broadcast Event Strip (0px layout shift) */}
+                  {eventFlash && failedVideos[eventFlash.kind] && (
+                    <div
+                      key={`flash-${scorePopKey}`}
+                      className={`kb-event-reveal absolute inset-0 z-10 flex items-center gap-2 overflow-hidden rounded-md border px-2.5 ${
+                        eventFlash.kind === "wicket"
+                          ? isDark
+                            ? "border-red-500/40 bg-[#2a1216]"
+                            : "border-red-200 bg-red-50"
+                          : eventFlash.kind === "six"
+                          ? isDark
+                            ? "border-emerald-500/40 bg-[#0d261e]"
+                            : "border-emerald-200 bg-emerald-50"
+                          : isDark
+                          ? "border-sky-500/40 bg-[#0d2136]"
+                          : "border-sky-200 bg-sky-50"
+                      }`}
+                    >
+                      <span className="relative inline-flex h-5 w-5 shrink-0 items-center justify-center">
+                        <span
+                          aria-hidden="true"
+                          className={`kb-ripple absolute inset-0 rounded-full ${
+                            eventFlash.kind === "wicket"
+                              ? "bg-[#dc2626]"
+                              : eventFlash.kind === "six"
+                              ? "bg-[#009270]"
+                              : "bg-[#0284c7]"
+                          }`}
+                        />
+                        <span
+                          className={`relative inline-flex h-5 w-5 items-center justify-center rounded-full font-mono text-[10px] font-extrabold text-white ${
+                            eventFlash.kind === "wicket"
+                              ? "bg-[#dc2626]"
+                              : eventFlash.kind === "six"
+                              ? "bg-[#009270]"
+                              : "bg-[#0284c7]"
+                          }`}
+                        >
+                          {eventFlash.kind === "wicket" ? "W" : eventFlash.kind === "six" ? "6" : "4"}
+                        </span>
                       </span>
+                      <div className="flex min-w-0 flex-1 items-baseline gap-1.5 truncate">
+                        <span
+                          className={`text-[11px] font-extrabold uppercase tracking-wider ${
+                            eventFlash.kind === "wicket"
+                              ? isDark
+                                ? "text-red-400"
+                                : "text-red-700"
+                              : eventFlash.kind === "six"
+                              ? isDark
+                                ? "text-emerald-400"
+                                : "text-emerald-700"
+                              : isDark
+                              ? "text-sky-400"
+                              : "text-sky-700"
+                          }`}
+                        >
+                          {eventFlash.title}
+                        </span>
+                        <span className={`truncate text-xs font-medium ${secondaryText}`}>
+                          {eventFlash.sub}
+                        </span>
+                      </div>
+                      <div
+                        aria-hidden="true"
+                        className={`kb-bar-drain absolute bottom-0 left-0 h-[2px] w-full ${
+                          eventFlash.kind === "wicket"
+                            ? "bg-[#dc2626]"
+                            : eventFlash.kind === "six"
+                            ? "bg-[#009270]"
+                            : "bg-[#0284c7]"
+                        }`}
+                      />
                     </div>
                   )}
-                  <div className="text-right">
+                </div>
+
+                {currentInningsNum === 2 && inn1 && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs">
+                    <span className={`font-semibold ${secondaryText}`}>
+                      {teamA} {inn1.runs}/{inn1.wickets} ({inn1.overs})
+                    </span>
+                    <span
+                      className={`hidden lg:inline font-semibold ${
+                        matchResultText ? "text-[#10b981]" : "text-[#ef4444]"
+                      }`}
+                    >
+                      •{" "}
+                      {matchResultText ??
+                        `${battingTeam} need ${runsNeeded} off ${ballsRemaining} balls${
+                          reqRunRate ? ` (RRR ${reqRunRate})` : ""
+                        }`}
+                    </span>
+                  </div>
+                )}
+
+                <div className="mt-2 flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-baseline gap-2">
+                    <span className={`text-sm font-bold uppercase tracking-wide ${mutedText}`}>
+                      {battingTeam}
+                    </span>
+                    <span
+                      key={scorePopKey}
+                      className="kb-score-pop inline-block font-mono text-3xl font-extrabold tracking-tight tabular-nums"
+                    >
+                      {current?.runs ?? 0}-{current?.wickets ?? 0}
+                    </span>
+                    <span className={`font-mono text-base tabular-nums ${mutedText}`}>
+                      ({current?.overs ?? "0.0"})
+                    </span>
+                  </div>
+                  <div className="shrink-0 text-right">
                     <span className={`text-xs font-medium ${mutedText}`}>CRR </span>
                     <span className="font-mono text-sm font-bold tabular-nums">
                       {current?.runRate ?? "0.00"}
                     </span>
                   </div>
                 </div>
-              </div>
 
-              {/* Cricbuzz-style Batter & Bowler Mini Table */}
-              <div className="mt-3 border-t border-[#e5e7eb] pt-2.5 text-xs">
-                <div className="grid grid-cols-12 text-[11px] font-semibold text-[#6b7280] pb-1">
-                  <span className="col-span-6">Batter</span>
-                  <span className="col-span-1 text-right">R</span>
-                  <span className="col-span-1 text-right">B</span>
-                  <span className="col-span-1 text-right">4s</span>
-                  <span className="col-span-1 text-right">6s</span>
-                  <span className="col-span-2 text-right">SR</span>
-                </div>
-                {scorecard?.striker ? (
-                  <div className="grid grid-cols-12 items-center py-0.5">
-                    <span className="col-span-6 truncate font-semibold text-[#0284c7]">
-                      {scorecard.striker} *
-                    </span>
-                    <span className="col-span-1 text-right font-mono font-bold tabular-nums">
-                      {strikerStats?.runs ?? 0}
-                    </span>
-                    <span className="col-span-1 text-right font-mono text-[#4b5563] tabular-nums">
-                      {strikerStats?.balls ?? 0}
-                    </span>
-                    <span className="col-span-1 text-right font-mono text-[#4b5563] tabular-nums">
-                      {strikerStats?.fours ?? 0}
-                    </span>
-                    <span className="col-span-1 text-right font-mono text-[#4b5563] tabular-nums">
-                      {strikerStats?.sixes ?? 0}
-                    </span>
-                    <span className="col-span-2 text-right font-mono text-[#4b5563] tabular-nums">
-                      {strikerStats?.strikeRate ?? "0.0"}
-                    </span>
+                {/* Batter & Bowler Mini Table */}
+                <div className={`mt-3 border-t pt-2.5 text-xs ${borderCol}`}>
+                  <div className={`grid grid-cols-12 pb-1 text-[11px] font-semibold ${mutedText}`}>
+                    <span className="col-span-6">Batter</span>
+                    <span className="col-span-1 text-right">R</span>
+                    <span className="col-span-1 text-right">B</span>
+                    <span className="col-span-1 text-right">4s</span>
+                    <span className="col-span-1 text-right">6s</span>
+                    <span className="col-span-2 text-right">SR</span>
                   </div>
-                ) : (
-                  <div className="py-1 text-[#6b7280]">Waiting for next delivery...</div>
-                )}
-                {scorecard?.nonStriker && (
-                  <div className="grid grid-cols-12 items-center py-0.5">
-                    <span className="col-span-6 truncate font-medium text-[#0284c7]">
-                      {scorecard.nonStriker}
-                    </span>
-                    <span className="col-span-1 text-right font-mono font-bold tabular-nums">
-                      {nonStrikerStats?.runs ?? 0}
-                    </span>
-                    <span className="col-span-1 text-right font-mono text-[#4b5563] tabular-nums">
-                      {nonStrikerStats?.balls ?? 0}
-                    </span>
-                    <span className="col-span-1 text-right font-mono text-[#4b5563] tabular-nums">
-                      {nonStrikerStats?.fours ?? 0}
-                    </span>
-                    <span className="col-span-1 text-right font-mono text-[#4b5563] tabular-nums">
-                      {nonStrikerStats?.sixes ?? 0}
-                    </span>
-                    <span className="col-span-2 text-right font-mono text-[#4b5563] tabular-nums">
-                      {nonStrikerStats?.strikeRate ?? "0.0"}
-                    </span>
-                  </div>
-                )}
-
-                <div className="mt-2 grid grid-cols-12 border-t border-[#f3f4f6] pt-2 text-[11px] font-semibold text-[#6b7280] pb-1">
-                  <span className="col-span-6">Bowler</span>
-                  <span className="col-span-2 text-right">O</span>
-                  <span className="col-span-1 text-right">R</span>
-                  <span className="col-span-1 text-right">W</span>
-                  <span className="col-span-2 text-right">ECO</span>
-                </div>
-                {scorecard?.currentBowler && (
-                  <div className="grid grid-cols-12 items-center py-0.5">
-                    <span className="col-span-6 truncate font-semibold text-[#0284c7]">
-                      {scorecard.currentBowler} *
-                    </span>
-                    <span className="col-span-2 text-right font-mono text-[#4b5563] tabular-nums">
-                      {bowlerStats?.overs ?? "0.0"}
-                    </span>
-                    <span className="col-span-1 text-right font-mono text-[#4b5563] tabular-nums">
-                      {bowlerStats?.runsConceded ?? 0}
-                    </span>
-                    <span className="col-span-1 text-right font-mono font-bold tabular-nums">
-                      {bowlerStats?.wickets ?? 0}
-                    </span>
-                    <span className="col-span-2 text-right font-mono text-[#4b5563] tabular-nums">
-                      {bowlerStats?.economy ?? "0.00"}
-                    </span>
-                  </div>
-                )}
-              </div>
-
-              {/* Recent Balls Strip (no scrollbar) */}
-              <div className="mt-3 flex items-center gap-2 border-t border-[#e5e7eb] pt-2.5">
-                <span className="shrink-0 whitespace-nowrap text-[11px] font-semibold uppercase tracking-wider text-[#6b7280]">
-                  Recent
-                </span>
-                <div className="flex items-center gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                  {currentInningsRecentBalls.length === 0 ? (
-                    <span className="text-xs text-[#9ca3af]">No balls bowled yet</span>
+                  {scorecard?.striker ? (
+                    <div className="grid grid-cols-12 items-center py-0.5">
+                      <span
+                        className={`col-span-6 truncate font-semibold ${
+                          isDark ? "text-[#38bdf8]" : "text-[#0284c7]"
+                        }`}
+                      >
+                        {scorecard.striker} *
+                      </span>
+                      <span className="col-span-1 text-right font-mono font-bold tabular-nums">
+                        {strikerStats?.runs ?? 0}
+                      </span>
+                      <span className={`col-span-1 text-right font-mono tabular-nums ${secondaryText}`}>
+                        {strikerStats?.balls ?? 0}
+                      </span>
+                      <span className={`col-span-1 text-right font-mono tabular-nums ${secondaryText}`}>
+                        {strikerStats?.fours ?? 0}
+                      </span>
+                      <span className={`col-span-1 text-right font-mono tabular-nums ${secondaryText}`}>
+                        {strikerStats?.sixes ?? 0}
+                      </span>
+                      <span className={`col-span-2 text-right font-mono tabular-nums ${secondaryText}`}>
+                        {strikerStats?.strikeRate ?? "0.0"}
+                      </span>
+                    </div>
                   ) : (
-                    currentInningsRecentBalls.map((b, idx) => {
-                      const badge = ballBadge(b);
-                      const isLatest = idx === currentInningsRecentBalls.length - 1;
-                      return (
-                        <span
-                          key={b.seq}
-                          className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full font-mono text-[11px] ${badge.cls} ${
-                            isLatest ? "kb-score-pop" : ""
-                          }`}
-                        >
-                          {badge.label}
-                        </span>
-                      );
-                    })
+                    <div className={`py-1 ${mutedText}`}>Waiting for next delivery...</div>
+                  )}
+                  {scorecard?.nonStriker && (
+                    <div className="grid grid-cols-12 items-center py-0.5">
+                      <span
+                        className={`col-span-6 truncate font-medium ${
+                          isDark ? "text-[#7dd3fc]" : "text-[#0369a1]"
+                        }`}
+                      >
+                        {scorecard.nonStriker}
+                      </span>
+                      <span className="col-span-1 text-right font-mono font-bold tabular-nums">
+                        {nonStrikerStats?.runs ?? 0}
+                      </span>
+                      <span className={`col-span-1 text-right font-mono tabular-nums ${secondaryText}`}>
+                        {nonStrikerStats?.balls ?? 0}
+                      </span>
+                      <span className={`col-span-1 text-right font-mono tabular-nums ${secondaryText}`}>
+                        {nonStrikerStats?.fours ?? 0}
+                      </span>
+                      <span className={`col-span-1 text-right font-mono tabular-nums ${secondaryText}`}>
+                        {nonStrikerStats?.sixes ?? 0}
+                      </span>
+                      <span className={`col-span-2 text-right font-mono tabular-nums ${secondaryText}`}>
+                        {nonStrikerStats?.strikeRate ?? "0.0"}
+                      </span>
+                    </div>
+                  )}
+
+                  <div
+                    className={`mt-2 grid grid-cols-12 border-t pb-1 pt-2 text-[11px] font-semibold ${borderCol} ${mutedText}`}
+                  >
+                    <span className="col-span-6">Bowler</span>
+                    <span className="col-span-1 text-right">O</span>
+                    <span className="col-span-1 text-right">R</span>
+                    <span className="col-span-2 text-right">W</span>
+                    <span className="col-span-2 text-right">ECO</span>
+                  </div>
+                  {scorecard?.currentBowler && (
+                    <div className="grid grid-cols-12 items-center py-0.5">
+                      <span
+                        className={`col-span-6 truncate font-semibold ${
+                          isDark ? "text-[#38bdf8]" : "text-[#0284c7]"
+                        }`}
+                      >
+                        {scorecard.currentBowler} *
+                      </span>
+                      <span className={`col-span-1 text-right font-mono tabular-nums ${secondaryText}`}>
+                        {bowlerStats?.overs ?? "0.0"}
+                      </span>
+                      <span className={`col-span-1 text-right font-mono tabular-nums ${secondaryText}`}>
+                        {bowlerStats?.runsConceded ?? 0}
+                      </span>
+                      <span className="col-span-2 text-right font-mono font-bold tabular-nums">
+                        {bowlerStats?.wickets ?? 0}
+                      </span>
+                      <span className={`col-span-2 text-right font-mono tabular-nums ${secondaryText}`}>
+                        {bowlerStats?.economy ?? "0.00"}
+                      </span>
+                    </div>
                   )}
                 </div>
-              </div>
-            </>
-          )}
+
+                {/* Recent Balls Strip */}
+                <div className={`mt-3 flex items-center gap-2 border-t pt-2.5 ${borderCol}`}>
+                  <span
+                    className={`shrink-0 whitespace-nowrap text-[11px] font-semibold uppercase tracking-wider ${mutedText}`}
+                  >
+                    Recent
+                  </span>
+                  <div
+                    ref={recentScrollRef}
+                    className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto px-1 py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                  >
+                    {currentInningsRecentBalls.length === 0 ? (
+                      <span className={`text-xs ${mutedText}`}>No balls bowled yet</span>
+                    ) : (
+                      currentInningsRecentBalls.map((b, idx) => {
+                        const badge = ballBadge(b, isDark);
+                        const isLatest = idx === currentInningsRecentBalls.length - 1;
+                        const hideOnNarrowMobile = idx < currentInningsRecentBalls.length - 6;
+                        const prevBall = idx > 0 ? currentInningsRecentBalls[idx - 1] : null;
+                        const showOverDivider =
+                          prevBall !== null && prevBall.over_num !== b.over_num;
+                        return (
+                          <div
+                            key={b.seq}
+                            className={`${
+                              hideOnNarrowMobile ? "hidden sm:inline-flex" : "inline-flex"
+                            } shrink-0 items-center gap-1.5`}
+                          >
+                            {showOverDivider && (
+                              <span
+                                aria-hidden="true"
+                                className={`text-xs font-light ${mutedText}`}
+                              >
+                                |
+                              </span>
+                            )}
+                            <span
+                              className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full font-mono text-[11px] ${
+                                badge.cls
+                              } ${
+                                isLatest
+                                  ? `kb-score-pop ring-2 ${
+                                      isDark
+                                        ? "ring-white/40 ring-offset-1 ring-offset-[#131822]"
+                                        : "ring-[#2563eb]/40 ring-offset-1 ring-offset-white"
+                                    }`
+                                  : ""
+                              }`}
+                            >
+                              {badge.label}
+                            </span>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         </section>
 
         {/* AI Innings Highlights Banner (G2) */}
         {inningsSummary && (
-          <section className="rounded-lg border border-[#a7f3d0] bg-[#ecfdf5] p-3.5 text-xs">
-            <div className="mb-1.5 flex items-center justify-between font-bold text-[#065f46]">
+          <section
+            aria-label="Innings highlights"
+            className={`rounded-lg border p-3.5 text-xs ${
+              isDark
+                ? "border-emerald-500/30 bg-emerald-950/30 text-emerald-200"
+                : "border-[#a7f3d0] bg-[#ecfdf5] text-[#064e3b]"
+            }`}
+          >
+            <div
+              className={`mb-1.5 flex items-center justify-between font-bold ${
+                isDark ? "text-emerald-300" : "text-[#065f46]"
+              }`}
+            >
               <span>AI Innings {inningsSummary.innings} Highlights</span>
               <button
+                type="button"
                 onClick={() => setInningsSummary(null)}
-                className="text-[#047857] hover:underline"
+                className="hover:underline"
               >
                 Dismiss
               </button>
             </div>
-            <ul className="list-disc space-y-1 pl-4 text-[#064e3b]">
+            <ul className="list-disc space-y-1 pl-4">
               {inningsSummary.highlights.map((h, i) => (
                 <li key={i}>{h}</li>
               ))}
@@ -1105,30 +1724,222 @@ export default function Home() {
           </section>
         )}
 
-        {/* Admin Simulate */}
+        {/* Admin Simulator Studio */}
         {user?.role === "admin" && (
-          <div className="flex justify-end">
-            <button
-              onClick={handleSimulate}
-              disabled={simulating}
-              className="rounded-md bg-[#d97706] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#b45309] disabled:opacity-50"
-            >
-              {simulating ? "Simulating..." : "+ Simulate Next Ball (Admin)"}
-            </button>
-          </div>
+          <section aria-label="Admin Simulator Studio" className={`p-3.5 ${cardCls}`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="inline-flex h-2 w-2 rounded-full bg-[#d97706]" />
+                <h2 className="text-xs font-bold uppercase tracking-wider">
+                  Admin Simulator
+                </h2>
+                {simStatus && (
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                      simStatus.paused || !simStatus.enabled
+                        ? isDark
+                          ? "bg-white/10 text-slate-300"
+                          : "bg-slate-100 text-slate-600"
+                        : "bg-[#10b981]/15 text-[#10b981]"
+                    }`}
+                  >
+                    {!simStatus.enabled
+                      ? "Auto Off"
+                      : simStatus.paused
+                      ? "Paused"
+                      : `Auto ${(simStatus.intervalMs / 1000).toFixed(1).replace(/\.0$/, "")}s`}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                {simStatus?.enabled && (
+                  <button
+                    type="button"
+                    disabled={simulating}
+                    onClick={() => handleSimulatorControl({ paused: !simStatus.paused })}
+                    className={`rounded-md border px-2.5 py-1 text-[11px] font-bold transition active:scale-[0.97] disabled:opacity-50 ${
+                      simStatus.paused
+                        ? "border-[#10b981]/40 bg-[#10b981]/15 text-[#10b981]"
+                        : "border-[#d97706]/40 bg-[#d97706]/15 text-[#d97706]"
+                    }`}
+                  >
+                    {simStatus.paused ? "Resume Auto" : "Pause Auto"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSimOpen((v) => !v)}
+                  className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold ${borderCol} ${mutedText}`}
+                >
+                  {simOpen ? "Hide" : "Options"}
+                </button>
+              </div>
+            </div>
+
+            {simOpen && (
+              <div className={`mt-3 space-y-2.5 border-t pt-3 ${borderCol}`}>
+                {/* Quick Ball Outcomes */}
+                <div>
+                  <div className={`mb-1.5 text-[11px] font-semibold ${mutedText}`}>
+                    Deliver Next Ball
+                  </div>
+                  <div className="grid grid-cols-6 gap-1.5 sm:grid-cols-10">
+                    {(
+                      [
+                        { label: "0", opts: { runs_batter: 0 }, cls: "" },
+                        { label: "1", opts: { runs_batter: 1 }, cls: "" },
+                        { label: "2", opts: { runs_batter: 2 }, cls: "" },
+                        { label: "3", opts: { runs_batter: 3 }, cls: "" },
+                        {
+                          label: "4",
+                          opts: { runs_batter: 4 },
+                          cls: "border-[#0284c7]/40 bg-[#0284c7]/15 text-[#38bdf8]",
+                        },
+                        {
+                          label: "6",
+                          opts: { runs_batter: 6 },
+                          cls: "border-[#009270]/40 bg-[#009270]/15 text-[#10b981]",
+                        },
+                        {
+                          label: "Wd",
+                          opts: { extra_type: "wide" as const, runs_extras: 1 },
+                          cls: "border-[#d97706]/40 bg-[#d97706]/15 text-[#f59e0b]",
+                        },
+                        {
+                          label: "Nb",
+                          opts: { extra_type: "no_ball" as const, runs_batter: 1, runs_extras: 1 },
+                          cls: "border-[#d97706]/40 bg-[#d97706]/15 text-[#f59e0b]",
+                        },
+                        {
+                          label: "Bye",
+                          opts: { extra_type: "bye" as const, runs_extras: 1 },
+                          cls: "",
+                        },
+                        {
+                          label: "Rnd",
+                          opts: undefined,
+                          cls: "border-[#2563eb]/40 bg-[#2563eb]/15 text-[#3b82f6]",
+                        },
+                      ] as const
+                    ).map((btn) => (
+                      <button
+                        key={btn.label}
+                        type="button"
+                        disabled={simulating}
+                        onClick={() => handleSimulate(btn.opts)}
+                        className={`min-h-[38px] rounded-md border text-xs font-bold transition active:scale-[0.96] disabled:opacity-40 ${
+                          btn.cls ||
+                          (isDark
+                            ? "border-[#2d3748] bg-[#0b0e14] text-slate-200 hover:border-slate-500"
+                            : "border-[#d1d5db] bg-[#f9fafb] text-[#111827] hover:bg-[#f3f4f6]")
+                        }`}
+                      >
+                        {btn.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Wicket + Match Controls */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <div className="flex items-center gap-1.5">
+                    <label htmlFor="sim-wicket-type" className="sr-only">
+                      Wicket type
+                    </label>
+                    <select
+                      id="sim-wicket-type"
+                      value={wicketType}
+                      onChange={(e) => setWicketType(e.target.value)}
+                      className={`h-9 rounded-md border px-2 text-xs font-medium ${inputCls}`}
+                    >
+                      <option value="caught">Caught</option>
+                      <option value="bowled">Bowled</option>
+                      <option value="lbw">LBW</option>
+                      <option value="run out">Run Out</option>
+                      <option value="stumped">Stumped</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={simulating}
+                      onClick={() => handleSimulate({ is_wicket: true, wicket_type: wicketType })}
+                      className="h-9 rounded-md bg-[#dc2626] px-3 text-xs font-bold text-white transition active:scale-[0.97] hover:bg-[#b91c1c] disabled:opacity-40"
+                    >
+                      + Wicket
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {simStatus?.enabled && (
+                      <div className={`inline-flex rounded-md border p-0.5 ${borderCol}`}>
+                        {[
+                          { label: "1.5s", ms: 1500 },
+                          { label: "3s", ms: 3000 },
+                          { label: "5s", ms: 5000 },
+                        ].map((sp) => (
+                          <button
+                            key={sp.ms}
+                            type="button"
+                            disabled={simulating}
+                            onClick={() => handleSimulatorControl({ intervalMs: sp.ms })}
+                            className={`rounded px-2 py-1 text-[11px] font-semibold transition ${
+                              simStatus.intervalMs === sp.ms
+                                ? "bg-[#2563eb] text-white"
+                                : mutedText
+                            }`}
+                          >
+                            {sp.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      disabled={simulating}
+                      onClick={() => handleSimulatorControl({ action: "complete_over" })}
+                      className={`h-8 rounded-md border px-2.5 text-[11px] font-semibold transition active:scale-[0.97] disabled:opacity-40 ${
+                        isDark
+                          ? "border-[#2d3748] bg-[#0b0e14] text-slate-200 hover:border-[#3b82f6]"
+                          : "border-[#cbd5e1] bg-[#f8fafc] text-[#334155] hover:border-[#2563eb]"
+                      }`}
+                    >
+                      Finish Over
+                    </button>
+                    <button
+                      type="button"
+                      disabled={simulating}
+                      onClick={() => handleSimulatorControl({ action: "reset" })}
+                      className={`h-8 rounded-md border px-2.5 text-[11px] font-semibold transition active:scale-[0.97] disabled:opacity-40 ${
+                        isDark
+                          ? "border-red-500/30 bg-red-950/30 text-red-300 hover:bg-red-950/50"
+                          : "border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
+                      }`}
+                    >
+                      Reset Match
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </section>
         )}
 
         {/* Responsive 2-column grid on desktop (lg:), single column on mobile */}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start">
           {/* Left Column (7/12): Live Feed */}
-          <div className={`${activeTab === "live" ? "block" : "hidden"} lg:col-span-7 lg:block`}>
+          <div
+            id="panel-live"
+            role="tabpanel"
+            aria-labelledby="mobile-tab-live"
+            className={`${activeTab === "live" ? "block" : "hidden"} lg:col-span-7 lg:block`}
+          >
             <section className={`p-4 ${cardCls}`}>
               <div className={`mb-3 flex items-center justify-between gap-2 border-b pb-2 ${borderCol}`}>
                 <h2 className="truncate text-sm font-bold">Commentary</h2>
                 <div className="flex shrink-0 items-center gap-3 whitespace-nowrap">
                   <button
+                    type="button"
                     onClick={() => setShowScoreTable((v) => !v)}
-                    className="text-xs font-semibold text-[#0284c7] hover:underline"
+                    className="text-xs font-semibold text-[#3b82f6] hover:underline"
                   >
                     {showScoreTable ? "Hide Card" : "Full Card"}
                   </button>
@@ -1136,30 +1947,50 @@ export default function Home() {
                 </div>
               </div>
 
-              {showScoreTable && current && (
-                <div className="mb-4 space-y-3 rounded-md border border-[#e5e7eb] bg-[#f9fafb] p-3 text-xs">
+              {showScoreTable && activeScorecardInnings && (
+                <div className={`mb-4 space-y-3 rounded-md border p-3 text-xs ${subSurface}`}>
+                  {(scorecard?.innings?.length ?? 0) > 1 && (
+                    <div className="flex gap-1.5 pb-1">
+                      {scorecard!.innings.map((inn, idx) => (
+                        <button
+                          key={inn.innings}
+                          type="button"
+                          onClick={() => setScorecardInningsIdx(idx)}
+                          className={`rounded px-2.5 py-1 text-xs font-semibold ${
+                            scorecardInningsIdx === idx
+                              ? "bg-[#2563eb] text-white"
+                              : isDark
+                              ? "bg-white/10 text-slate-300"
+                              : "bg-slate-200 text-slate-700"
+                          }`}
+                        >
+                          {inn.innings === 1 ? teamA : teamB} ({inn.runs}/{inn.wickets})
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   <div>
-                    <div className="mb-1.5 font-bold text-[#374151]">Batting</div>
+                    <div className={`mb-1.5 font-bold ${secondaryText}`}>Batting</div>
                     <div className="space-y-1">
-                      {(current.batters ?? []).map((bat) => (
-                        <div key={bat.name} className="flex justify-between text-[#111827]">
+                      {(activeScorecardInnings.batters ?? []).map((bat) => (
+                        <div key={bat.name} className="flex justify-between">
                           <span>
                             {bat.name} {bat.out ? `(${bat.wicketType ?? "out"})` : "*"}
                           </span>
-                          <span className="font-mono text-[#4b5563]">
+                          <span className={`font-mono ${mutedText}`}>
                             {bat.runs} ({bat.balls}) • SR {bat.strikeRate}
                           </span>
                         </div>
                       ))}
                     </div>
                   </div>
-                  <div className="border-t border-[#e5e7eb] pt-2">
-                    <div className="mb-1.5 font-bold text-[#374151]">Bowling</div>
+                  <div className={`border-t pt-2 ${borderCol}`}>
+                    <div className={`mb-1.5 font-bold ${secondaryText}`}>Bowling</div>
                     <div className="space-y-1">
-                      {(current.bowlers ?? []).map((bowl) => (
-                        <div key={bowl.name} className="flex justify-between text-[#111827]">
+                      {(activeScorecardInnings.bowlers ?? []).map((bowl) => (
+                        <div key={bowl.name} className="flex justify-between">
                           <span>{bowl.name}</span>
-                          <span className="font-mono text-[#4b5563]">
+                          <span className={`font-mono ${mutedText}`}>
                             {bowl.overs} ov • {bowl.wickets}/{bowl.runsConceded} • Econ {bowl.economy}
                           </span>
                         </div>
@@ -1170,20 +2001,27 @@ export default function Home() {
               )}
 
               {balls.length === 0 ? (
-                <p className="py-8 text-center text-sm text-[#6b7280]">
+                <p className={`py-8 text-center text-sm ${mutedText}`}>
                   Waiting for the next delivery...
                 </p>
               ) : (
-                <ul className="divide-y divide-[#f3f4f6]">
+                <ul className={`divide-y ${divideCol}`}>
                   {balls.map((b, idx) => {
-                    const badge = ballBadge(b);
+                    const badge = ballBadge(b, isDark);
+                    const accentCls = b.is_wicket
+                      ? "border-l-2 border-l-[#dc2626] pl-2.5"
+                      : b.runs_batter === 6
+                      ? "border-l-2 border-l-[#009270] pl-2.5"
+                      : b.runs_batter === 4
+                      ? "border-l-2 border-l-[#0284c7] pl-2.5"
+                      : "";
                     return (
                       <li
                         key={b.seq}
-                        className={`flex items-start gap-3 py-3 ${idx === 0 ? "kb-slide-in" : ""}`}
+                        className={`flex items-start gap-3 py-3 ${accentCls} ${idx === 0 ? "kb-slide-in" : ""}`}
                       >
                         <div className="flex flex-col items-center gap-1">
-                          <span className="font-mono text-xs font-semibold text-[#374151] tabular-nums">
+                          <span className={`font-mono text-xs font-semibold tabular-nums ${secondaryText}`}>
                             {b.over_num - 1}.{b.ball_in_over}
                           </span>
                           <span
@@ -1245,16 +2083,26 @@ export default function Home() {
                 return (
                   <button
                     key={key}
+                    type="button"
                     role="tab"
                     aria-selected={selected}
+                    aria-controls={`panel-${key}`}
+                    onKeyDown={(e) => handleTabKeyDown(e, ["predict", "chat", "ask"], key)}
                     onClick={() => setActiveTab(key)}
-                    className={`rounded-md py-2 text-xs font-bold transition ${
+                    className={`rounded-md py-2 text-xs font-bold transition active:scale-[0.98] ${
                       selected
                         ? "bg-[#2563eb] text-white"
                         : `${mutedText} hover:opacity-80`
                     }`}
                   >
-                    {label}
+                    <span className="inline-flex items-center justify-center gap-1">
+                      {label}
+                      {key === "chat" && unreadChat > 0 && (
+                        <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#10b981] px-1 text-[10px] font-bold text-white">
+                          {unreadChat}
+                        </span>
+                      )}
+                    </span>
                   </button>
                 );
               })}
@@ -1262,27 +2110,40 @@ export default function Home() {
 
             {/* Predict & Leaderboard */}
             {(activeTab === "predict" || activeTab === "live") && (
-              <div className={`${activeTab === "live" ? "hidden lg:flex" : "flex"} flex-col gap-3`}>
+              <div
+                id="panel-predict"
+                role="tabpanel"
+                className={`${activeTab === "live" ? "hidden lg:flex" : "flex"} flex-col gap-3`}
+              >
                 <section className={`p-4 ${cardCls}`}>
                   <div className="mb-2 flex items-center justify-between">
                     <h2 className="text-sm font-bold">
-                      Predict Inn {currentInningsNum}, Over {nextPredictOver}
+                      {canPredict
+                        ? `Predict Inn ${predictInnings}, Over ${predictOver}`
+                        : "Predictions"}
                     </h2>
                     <span className={`text-xs font-medium ${mutedText}`}>10 pts / 3 pts</span>
                   </div>
 
-                  {currentOverStarted >= (match?.total_overs ?? 5) ? (
-                    <p className="text-xs text-[#6b7280]">
-                      Final over underway — next prediction opens next innings.
+                  {!canPredict ? (
+                    <p className={`text-xs ${mutedText}`}>
+                      {match?.status === "completed"
+                        ? "Match complete — new demo match starts shortly."
+                        : "Final over underway — new match opens shortly."}
                     </p>
                   ) : (
                     <div className="grid grid-cols-3 gap-2 pt-1">
                       {(["0-5", "6-10", "11+"] as const).map((bucket) => (
                         <button
                           key={bucket}
+                          type="button"
                           disabled={predLoading || alreadyPredictedNext}
                           onClick={() => handlePredict(bucket)}
-                          className="min-h-[44px] rounded-md border border-[#d1d5db] bg-[#f9fafb] py-2.5 text-sm font-bold text-[#111827] hover:border-[#009270] hover:bg-[#ecfdf5] hover:text-[#009270] disabled:opacity-40"
+                          className={`min-h-[44px] rounded-md border py-2.5 text-sm font-bold transition active:scale-[0.97] disabled:opacity-40 ${
+                            isDark
+                              ? "border-[#2d3748] bg-[#0b0e14] text-[#f8fafc] hover:border-[#10b981] hover:bg-emerald-950/40 hover:text-[#10b981]"
+                              : "border-[#d1d5db] bg-[#f9fafb] text-[#111827] hover:border-[#009270] hover:bg-[#ecfdf5] hover:text-[#009270]"
+                          }`}
                         >
                           {bucket} runs
                         </button>
@@ -1290,26 +2151,48 @@ export default function Home() {
                     </div>
                   )}
 
+                  {!user && canPredict && (
+                    <div
+                      className={`mt-2.5 flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs ${subSurface}`}
+                    >
+                      <span className={mutedText}>Sign in to lock predictions</span>
+                      <button
+                        type="button"
+                        onClick={() => quickLogin("fan@krikbuzz.live", "fan123")}
+                        className="shrink-0 rounded bg-[#2563eb] px-2.5 py-1 font-bold text-white hover:bg-[#1d4ed8]"
+                      >
+                        Demo Fan
+                      </button>
+                    </div>
+                  )}
+
                   {predFeedback && (
-                    <p className="mt-2.5 text-xs font-semibold text-[#009270]">{predFeedback}</p>
+                    <p
+                      role="status"
+                      className={`mt-2.5 text-xs font-semibold ${
+                        predFeedback.isError ? "text-[#ef4444]" : "text-[#10b981]"
+                      }`}
+                    >
+                      {predFeedback.text}
+                    </p>
                   )}
 
                   {myPredictions.length > 0 && (
-                    <div className="mt-4 border-t border-[#e5e7eb] pt-3">
-                      <div className="mb-2 text-xs font-bold text-[#4b5563]">Your Predictions</div>
+                    <div className={`mt-4 border-t pt-3 ${borderCol}`}>
+                      <div className={`mb-2 text-xs font-bold ${secondaryText}`}>Your Predictions</div>
                       <div className="space-y-1.5 text-xs">
                         {myPredictions.slice(0, 6).map((p) => (
-                          <div key={p.id} className="flex justify-between text-[#111827]">
+                          <div key={p.id} className="flex justify-between">
                             <span>
                               Inn {p.innings}, Over {p.over} → <strong>{p.bucket}</strong>
                             </span>
                             <span
                               className={
                                 p.points_awarded === null
-                                  ? "text-[#6b7280]"
+                                  ? mutedText
                                   : p.points_awarded > 0
-                                  ? "font-bold text-[#009270]"
-                                  : "text-[#6b7280]"
+                                  ? "font-bold text-[#10b981]"
+                                  : mutedText
                               }
                             >
                               {p.points_awarded === null ? "Pending" : `+${p.points_awarded} pts`}
@@ -1324,16 +2207,16 @@ export default function Home() {
                 <section className={`p-4 ${cardCls}`}>
                   <h2 className="mb-3 text-sm font-bold">Live Leaderboard</h2>
                   {leaderboard.length === 0 ? (
-                    <p className="text-xs text-[#6b7280]">No predictions scored yet.</p>
+                    <p className={`text-xs ${mutedText}`}>No predictions scored yet.</p>
                   ) : (
-                    <ul className="divide-y divide-[#f3f4f6] text-sm">
+                    <ul className={`divide-y text-sm ${divideCol}`}>
                       {leaderboard.map((row, idx) => (
                         <li key={row.user_id} className="flex items-center justify-between py-2">
                           <div className="flex items-center gap-2.5">
-                            <span className="w-5 font-mono text-xs text-[#6b7280]">#{idx + 1}</span>
-                            <span className="font-semibold text-[#111827]">{row.name}</span>
+                            <span className={`w-5 font-mono text-xs ${mutedText}`}>#{idx + 1}</span>
+                            <span className="font-semibold">{row.name}</span>
                           </div>
-                          <span className="font-mono text-xs font-bold text-[#009270]">
+                          <span className="font-mono text-xs font-bold text-[#10b981]">
                             {row.points} pts
                           </span>
                         </li>
@@ -1346,68 +2229,260 @@ export default function Home() {
 
             {/* Fan Chat */}
             {activeTab === "chat" && (
-              <section className={`flex flex-col gap-3 p-4 ${cardCls}`}>
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-bold">Fan Chat</h2>
-                  <span className={`text-[11px] ${mutedText}`}>AI moderated • 5 msgs / 10s</span>
+              <section id="panel-chat" role="tabpanel" className={`flex flex-col gap-2.5 p-3.5 ${cardCls}`}>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-sm font-bold">Fan Chat</h2>
+                    <span className="inline-flex h-2 w-2 rounded-full bg-[#10b981]" />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className={`text-[11px] ${mutedText}`}>5 msgs / 10s</span>
+                    {user?.role === "admin" && chatMessages.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={simulating}
+                        onClick={() => handleSimulatorControl({ action: "clear_chat" })}
+                        className={`rounded border px-2 py-0.5 text-[10px] font-semibold transition ${
+                          isDark
+                            ? "border-red-500/30 bg-red-950/30 text-red-300 hover:bg-red-950/50"
+                            : "border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
+                        }`}
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
                 </div>
 
-                <div className={`flex max-h-80 flex-col gap-2 overflow-y-auto rounded-lg border p-3 ${borderCol} ${isDark ? "bg-[#0b0e14]" : "bg-[#f9fafb]"}`}>
-                  {chatMessages.length === 0 ? (
-                    <p className="py-8 text-center text-xs text-[#6b7280]">
-                      No messages yet. Start the banter!
-                    </p>
-                  ) : (
-                    chatMessages.map((m) => {
-                      const isMine = user?.id === m.user_id;
-                      return (
-                        <div
-                          key={m.id}
-                          className={`flex max-w-[85%] flex-col rounded-xl px-3 py-2 text-xs ${
-                            isMine
-                              ? "self-end bg-[#009270] text-white"
-                              : "self-start border border-[#e5e7eb] bg-white text-[#111827]"
-                          }`}
-                        >
-                          <span
-                            className={`mb-0.5 text-[10px] font-bold ${
-                              isMine ? "text-white/80" : "text-[#0284c7]"
+                {/* Live Chat Stream + IG Live Floating Emoji Overlay */}
+                <div className="relative">
+                  <div
+                    ref={chatListRef}
+                    className={`flex h-[290px] sm:h-[340px] flex-col gap-1.5 overflow-y-auto rounded-lg px-2.5 py-2 ${
+                      isDark ? "bg-[#0b0e14]" : "bg-[#f8fafc]"
+                    }`}
+                  >
+                    {chatMessages.length === 0 ? (
+                      <div className="my-auto py-6 text-center">
+                        <p className={`text-xs font-semibold ${secondaryText}`}>
+                          Live chat is open
+                        </p>
+                        <p className={`mt-0.5 text-[11px] ${mutedText}`}>
+                          Say hello or tap ❤️ / 🎉 next to Send
+                        </p>
+                      </div>
+                    ) : (
+                      chatMessages.map((m) => {
+                        const isMine = user?.id === m.user_id;
+                        const initial = (m.user_name?.trim()[0] ?? "F").toUpperCase();
+                        const timeLabel = m.created_at
+                          ? new Date(m.created_at).toLocaleTimeString([], {
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })
+                          : "";
+                        return (
+                          <div
+                            key={m.id}
+                            className={`kb-slide-in flex items-start gap-2 ${
+                              isMine ? "justify-end" : "justify-start"
                             }`}
                           >
-                            {isMine ? "You" : m.user_name}
-                          </span>
-                          <span className="break-words leading-relaxed">{m.text}</span>
-                        </div>
-                      );
-                    })
-                  )}
+                            {!isMine && (
+                              <span
+                                aria-hidden="true"
+                                className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-bold ${
+                                  isDark
+                                    ? "bg-[#1e293b] text-[#38bdf8]"
+                                    : "bg-[#e0f2fe] text-[#0369a1]"
+                                }`}
+                              >
+                                {initial}
+                              </span>
+                            )}
+                            <div
+                              className={`max-w-[85%] rounded-xl px-2.5 py-1.5 text-xs ${
+                                isMine
+                                  ? "bg-[#009270] text-white"
+                                  : isDark
+                                  ? "bg-[#172030] text-[#f1f5f9]"
+                                  : "bg-white text-[#0f172a] shadow-2xs"
+                              }`}
+                            >
+                              <div className="flex items-baseline gap-1.5">
+                                <span
+                                  className={`text-[10px] font-bold ${
+                                    isMine
+                                      ? "text-white/85"
+                                      : isDark
+                                      ? "text-[#38bdf8]"
+                                      : "text-[#0284c7]"
+                                  }`}
+                                >
+                                  {isMine ? "You" : m.user_name}
+                                </span>
+                                {timeLabel && (
+                                  <span
+                                    className={`text-[9px] tabular-nums ${
+                                      isMine ? "text-white/70" : mutedText
+                                    }`}
+                                  >
+                                    {timeLabel}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="break-words leading-snug">{m.text}</p>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  {/* IG Live Floating Emojis Overlay */}
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 z-10 overflow-hidden rounded-lg"
+                  >
+                    {floatingReactions.map((r) => (
+                      <span
+                        key={r.id}
+                        style={{
+                          right: `${16 + r.offset}px`,
+                          animationDelay: `${r.delayMs}ms`,
+                        }}
+                        className={`${
+                          r.dir === "l" ? "kb-ig-float-l" : "kb-ig-float-r"
+                        } absolute bottom-1 select-none text-lg leading-none`}
+                      >
+                        {r.emoji}
+                      </span>
+                    ))}
+                  </div>
                 </div>
 
-                {chatError && <p className="text-xs font-medium text-[#dc2626]">{chatError}</p>}
+                {chatError && (
+                  <p role="alert" className="text-xs font-medium text-[#ef4444]">
+                    {chatError}
+                  </p>
+                )}
 
-                <form onSubmit={handleSendChat} className="flex gap-2">
-                  <input
-                    type="text"
-                    placeholder={user ? "Message fans..." : "Sign in to chat..."}
-                    value={chatInput}
-                    onChange={(e) => setChatInput(e.target.value)}
-                    maxLength={300}
-                    className={`min-h-[44px] flex-1 px-3 py-2 text-sm ${inputCls}`}
-                  />
-                  <button
-                    type="submit"
-                    disabled={chatSending}
-                    className="min-h-[44px] rounded-md bg-[#2563eb] px-4 py-2 text-xs font-bold text-white hover:bg-[#1d4ed8] disabled:opacity-50"
-                  >
-                    Send
-                  </button>
-                </form>
+                {!user ? (
+                  <div className="flex items-center gap-1.5">
+                    <div
+                      className={`flex flex-1 items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${subSurface}`}
+                    >
+                      <span className={`truncate ${mutedText}`}>Sign in to chat</span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => quickLogin("fan@krikbuzz.live", "fan123")}
+                          className={`rounded-md border px-2 py-1 text-[11px] font-semibold ${borderCol}`}
+                        >
+                          Demo Fan
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openAuthDrawer("login")}
+                          className="rounded-md bg-[#2563eb] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#1d4ed8]"
+                        >
+                          Sign In
+                        </button>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleReactionTap("heart")}
+                      aria-label="Send Heart reaction"
+                      title="Heart"
+                      className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-md border text-base transition active:scale-90 ${
+                        isDark
+                          ? "border-[#2d3748] bg-[#0b0e14] hover:border-[#ef4444]"
+                          : "border-[#cbd5e1] bg-white hover:border-[#fb7185]"
+                      }`}
+                    >
+                      ❤️
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleReactionTap("confetti")}
+                      aria-label="Send Confetti reaction"
+                      title="Confetti"
+                      className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-md border text-base transition active:scale-90 ${
+                        isDark
+                          ? "border-[#2d3748] bg-[#0b0e14] hover:border-[#38bdf8]"
+                          : "border-[#cbd5e1] bg-white hover:border-[#38bdf8]"
+                      }`}
+                    >
+                      🎉
+                    </button>
+                  </div>
+                ) : (
+                  <form onSubmit={handleSendChat} className="flex items-center gap-1.5">
+                    <div className="relative min-w-0 flex-1">
+                      <label htmlFor="chat-input" className="sr-only">
+                        Chat message
+                      </label>
+                      <input
+                        id="chat-input"
+                        type="text"
+                        placeholder="Message fans..."
+                        value={chatInput}
+                        onChange={(e) => setChatInput(e.target.value)}
+                        maxLength={300}
+                        className={`min-h-[42px] w-full px-3 py-2 text-sm ${
+                          chatInput.length > 0 ? "pr-12" : ""
+                        } ${inputCls}`}
+                      />
+                      {chatInput.length > 0 && (
+                        <span
+                          className={`pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[10px] tabular-nums ${mutedText}`}
+                        >
+                          {chatInput.length}/300
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleReactionTap("heart")}
+                      aria-label="Send Heart reaction"
+                      title="Heart"
+                      className={`inline-flex h-[42px] w-10 shrink-0 items-center justify-center rounded-md border text-base transition active:scale-90 ${
+                        isDark
+                          ? "border-[#2d3748] bg-[#0b0e14] hover:border-[#ef4444]"
+                          : "border-[#cbd5e1] bg-white hover:border-[#fb7185]"
+                      }`}
+                    >
+                      ❤️
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleReactionTap("confetti")}
+                      aria-label="Send Confetti reaction"
+                      title="Confetti"
+                      className={`inline-flex h-[42px] w-10 shrink-0 items-center justify-center rounded-md border text-base transition active:scale-90 ${
+                        isDark
+                          ? "border-[#2d3748] bg-[#0b0e14] hover:border-[#38bdf8]"
+                          : "border-[#cbd5e1] bg-white hover:border-[#38bdf8]"
+                      }`}
+                    >
+                      🎉
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={chatSending || !chatInput.trim()}
+                      className="min-h-[42px] shrink-0 rounded-md bg-[#2563eb] px-3.5 py-2 text-xs font-bold text-white transition active:scale-[0.97] hover:bg-[#1d4ed8] disabled:opacity-50"
+                    >
+                      {chatSending ? "..." : "Send"}
+                    </button>
+                  </form>
+                )}
               </section>
             )}
 
             {/* Ask the Match */}
             {activeTab === "ask" && (
-              <section className={`flex flex-col gap-3 p-4 ${cardCls}`}>
+              <section id="panel-ask" role="tabpanel" className={`flex flex-col gap-3 p-4 ${cardCls}`}>
                 <div>
                   <h2 className="text-sm font-bold">Ask the Match (Grounded AI)</h2>
                   <p className={`text-xs ${mutedText}`}>
@@ -1426,7 +2501,11 @@ export default function Home() {
                       key={q}
                       type="button"
                       onClick={() => handleAsk(q)}
-                      className="rounded-full border border-[#d1d5db] bg-[#f9fafb] px-2.5 py-1 text-xs font-medium text-[#374151] hover:border-[#009270] hover:text-[#009270]"
+                      className={`rounded-full border px-2.5 py-1 text-xs font-medium transition ${
+                        isDark
+                          ? "border-[#2d3748] bg-[#0b0e14] text-slate-300 hover:border-[#10b981] hover:text-[#10b981]"
+                          : "border-[#d1d5db] bg-[#f9fafb] text-[#374151] hover:border-[#009270] hover:text-[#009270]"
+                      }`}
                     >
                       {q}
                     </button>
@@ -1440,7 +2519,11 @@ export default function Home() {
                   }}
                   className="flex gap-2"
                 >
+                  <label htmlFor="ask-input" className="sr-only">
+                    Ask a question about the match
+                  </label>
                   <input
+                    id="ask-input"
                     type="text"
                     placeholder="Ask a question about the match..."
                     value={askInput}
@@ -1455,7 +2538,7 @@ export default function Home() {
                     aria-label="Voice Ask"
                     className={`min-h-[44px] rounded-md border px-3 text-xs font-bold transition ${
                       listening
-                        ? "border-[#dc2626] bg-[#fef2f2] text-[#dc2626]"
+                        ? "border-[#dc2626] bg-[#dc2626]/10 text-[#ef4444]"
                         : `${borderCol} ${mutedText} hover:border-[#2563eb]`
                     }`}
                   >
@@ -1470,17 +2553,20 @@ export default function Home() {
                   </button>
                 </form>
 
-                <div className="space-y-2.5">
-                  {askHistory.map((item, idx) => (
-                    <div
-                      key={idx}
-                      className="space-y-1 rounded-md border border-[#e5e7eb] bg-[#f9fafb] p-3 text-xs"
-                    >
-                      <div className="font-semibold text-[#6b7280]">Q: {item.q}</div>
-                      <div className="text-sm text-[#111827]">{item.a}</div>
-                    </div>
-                  ))}
-                </div>
+                {askHistory.length === 0 ? (
+                  <p className={`py-4 text-center text-xs ${mutedText}`}>
+                    Ask about batters, bowlers, run rates, or test a refusal question like &ldquo;Who won the toss?&rdquo;
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {askHistory.map((item, idx) => (
+                      <div key={idx} className={`space-y-1 rounded-md border p-3 text-xs ${subSurface}`}>
+                        <div className={`font-semibold ${mutedText}`}>Q: {item.q}</div>
+                        <div className="text-sm">{item.a}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </section>
             )}
           </div>

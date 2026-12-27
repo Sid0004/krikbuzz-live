@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from "express";
 import jwt from "jsonwebtoken";
 import { env } from "../config/env.js";
+import { pool } from "../db/pool.js";
 
 export type UserRole = "fan" | "admin";
 
@@ -24,12 +25,12 @@ export function signToken(user: AuthUser): string {
       role: user.role,
     },
     env.jwtSecret,
-    { expiresIn: "7d" }
+    { algorithm: "HS256", expiresIn: "7d" }
   );
 }
 
 export function verifyToken(token: string): AuthUser {
-  const decoded = jwt.verify(token, env.jwtSecret) as jwt.JwtPayload;
+  const decoded = jwt.verify(token, env.jwtSecret, { algorithms: ["HS256"] }) as jwt.JwtPayload;
   if (!decoded || typeof decoded.sub !== "string" || typeof decoded.email !== "string") {
     throw new Error("Invalid token payload");
   }
@@ -62,7 +63,7 @@ export function requireAuth(req: AuthRequest, res: Response, next: NextFunction)
 }
 
 export function requireRole(role: UserRole) {
-  return (req: AuthRequest, res: Response, next: NextFunction): void => {
+  return async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
     if (!req.user) {
       res.status(401).json({ error: "Authentication required" });
       return;
@@ -71,7 +72,27 @@ export function requireRole(role: UserRole) {
       res.status(403).json({ error: `Forbidden: requires ${role} role` });
       return;
     }
-    next();
+    try {
+      // Verify current role in DB so demoted or deleted accounts cannot use stale tokens
+      const dbRes = await pool.query<{ role: UserRole }>(
+        `SELECT role FROM users WHERE id = $1`,
+        [req.user.id]
+      );
+      const dbUser = dbRes.rows[0];
+      if (!dbUser) {
+        res.status(401).json({ error: "User account no longer exists" });
+        return;
+      }
+      if (dbUser.role !== role) {
+        res.status(403).json({ error: `Forbidden: requires ${role} role` });
+        return;
+      }
+      req.user.role = dbUser.role;
+      next();
+    } catch (err) {
+      console.error("[auth] role check error:", err);
+      res.status(500).json({ error: "Internal server error" });
+    }
   };
 }
 

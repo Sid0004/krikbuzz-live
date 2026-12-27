@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   bucketForRuns,
   computeInningsScorecard,
+  computeMatchScorecard,
   formatOvers,
   scorePrediction,
   type BallRecord,
@@ -67,4 +68,19 @@ test("scorePrediction awards 10 for exact bucket, 3 for adjacent, 0 otherwise", 
   assert.equal(scorePrediction("0-5", 14), 0);
   assert.equal(scorePrediction("6-10", 12), 3);
   assert.equal(scorePrediction("11+", 15), 10);
+});
+
+test("computeMatchScorecard exposes both innings and active striker/bowler", () => {
+  const balls: BallRecord[] = [
+    makeBall({ seq: 1, innings: 1, runs_batter: 4, batsman: "Rohit Sharma", non_striker: "Yashasvi Jaiswal", bowler: "Mitchell Starc" }),
+    makeBall({ seq: 2, innings: 2, runs_batter: 6, batsman: "Travis Head", non_striker: "Mitchell Marsh", bowler: "Jasprit Bumrah" }),
+  ];
+
+  const matchCard = computeMatchScorecard(balls, 2);
+  assert.equal(matchCard.innings.length, 2);
+  assert.equal(matchCard.current.innings, 2);
+  assert.equal(matchCard.current.runs, 6);
+  assert.equal(matchCard.striker, "Travis Head");
+  assert.equal(matchCard.nonStriker, "Mitchell Marsh");
+  assert.equal(matchCard.currentBowler, "Jasprit Bumrah");
 });

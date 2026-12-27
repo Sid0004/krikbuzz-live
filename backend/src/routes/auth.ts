@@ -7,16 +7,43 @@ import { requireAuth, signToken, type AuthRequest, type UserRole } from "../midd
 export const authRouter = Router();
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const AUTH_WINDOW_MS = 60_000;
+const AUTH_MAX_ATTEMPTS = 30;
+const localAuthBuckets = new Map<string, number[]>();
+
+function checkLocalAuthLimit(ip: string): boolean {
+  const now = Date.now();
+  const cutoff = now - AUTH_WINDOW_MS;
+  const recent = (localAuthBuckets.get(ip) ?? []).filter((t) => t > cutoff);
+  if (recent.length >= AUTH_MAX_ATTEMPTS) {
+    localAuthBuckets.set(ip, recent);
+    return false;
+  }
+  recent.push(now);
+  localAuthBuckets.set(ip, recent);
+  if (localAuthBuckets.size > 5000) {
+    for (const [k, v] of localAuthBuckets) {
+      if (v.length === 0 || v[v.length - 1]! <= cutoff) localAuthBuckets.delete(k);
+    }
+  }
+  return true;
+}
 
 async function checkAuthRateLimit(req: Request): Promise<boolean> {
-  if (redis.status !== "ready") return true;
   const ip = req.ip || req.socket.remoteAddress || "unknown";
-  const key = `ratelimit:auth:${ip}`;
-  const count = await redis.incr(key);
-  if (count === 1) {
-    await redis.expire(key, 60);
+  if (redis.status !== "ready") {
+    return checkLocalAuthLimit(ip);
   }
-  return count <= 30;
+  try {
+    const key = `ratelimit:auth:${ip}`;
+    const count = await redis.incr(key);
+    if (count === 1) {
+      await redis.expire(key, 60);
+    }
+    return count <= AUTH_MAX_ATTEMPTS;
+  } catch {
+    return checkLocalAuthLimit(ip);
+  }
 }
 
 interface UserRow {

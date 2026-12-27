@@ -1,5 +1,5 @@
-const CACHE_NAME = "krikbuzz-assets-v2";
-const SHELL_ASSETS = ["/manifest.json", "/globe.svg"];
+const CACHE_NAME = "krikbuzz-pwa-v3";
+const SHELL_ASSETS = ["/", "/manifest.json", "/logo.svg", "/globe.svg"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -20,20 +20,34 @@ self.addEventListener("activate", (event) => {
 });
 
 self.addEventListener("fetch", (event) => {
+  const url = new URL(event.request.url);
   if (
     event.request.method !== "GET" ||
-    event.request.mode === "navigate" ||
-    event.request.url.includes("/api/")
+    url.origin !== self.location.origin ||
+    url.pathname.startsWith("/api/") ||
+    url.pathname.startsWith("/ws")
   ) {
     return;
   }
+
+  // Network-first with offline cache fallback for both navigation (app shell) and static assets
   event.respondWith(
     fetch(event.request)
       .then((res) => {
-        const copy = res.clone();
-        caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy)).catch(() => {});
+        if (res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy)).catch(() => {});
+        }
         return res;
       })
-      .catch(() => caches.match(event.request))
+      .catch(async () => {
+        const cached = await caches.match(event.request);
+        if (cached) return cached;
+        if (event.request.mode === "navigate") {
+          const shell = await caches.match("/");
+          if (shell) return shell;
+        }
+        return new Response("Offline", { status: 503, statusText: "Offline" });
+      })
   );
 });

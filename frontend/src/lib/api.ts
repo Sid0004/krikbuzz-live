@@ -8,11 +8,35 @@ import type {
   User,
 } from "./types";
 
-export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
-export const WS_URL = process.env.NEXT_PUBLIC_WS_URL ?? "ws://localhost:4000";
+const RAW_API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
+const RAW_WS_URL = process.env.NEXT_PUBLIC_WS_URL ?? "ws://localhost:4000";
+
+function resolveLoopbackUrl(raw: string, ws = false): string {
+  if (typeof window === "undefined") return raw;
+  const host = window.location.hostname;
+  if (!raw || raw === "/") {
+    if (ws) {
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      return `${proto}//${window.location.host}`;
+    }
+    return window.location.origin;
+  }
+  if (host !== "localhost" && host !== "127.0.0.1") {
+    return raw.replace("://localhost", `://${host}`).replace("://127.0.0.1", `://${host}`);
+  }
+  return raw;
+}
+
+export function getApiUrl(): string {
+  return resolveLoopbackUrl(RAW_API_URL, false);
+}
+
+export function getWsUrl(): string {
+  return resolveLoopbackUrl(RAW_WS_URL, true);
+}
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const res = await fetch(`${API_URL}${path}`, {
+  const res = await fetch(`${getApiUrl()}${path}`, {
     ...options,
     headers: {
       "Content-Type": "application/json",
@@ -58,10 +82,50 @@ export function fetchMe(token: string): Promise<{ user: User }> {
   });
 }
 
-export function simulateBall(matchId: string, token: string): Promise<unknown> {
+export interface SimulateBallOptions {
+  runs_batter?: number;
+  runs_extras?: number;
+  extra_type?: "none" | "wide" | "no_ball" | "bye" | "leg_bye";
+  is_wicket?: boolean;
+  wicket_type?: string | null;
+}
+
+export interface SimulatorStatus {
+  enabled: boolean;
+  paused: boolean;
+  intervalMs: number;
+}
+
+export function simulateBall(
+  matchId: string,
+  token: string,
+  options?: SimulateBallOptions
+): Promise<unknown> {
   return request(`/api/matches/${encodeURIComponent(matchId)}/simulate`, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}` },
+    body: JSON.stringify(options ?? {}),
+  });
+}
+
+export function fetchSimulatorStatus(
+  matchId: string,
+  token: string
+): Promise<{ simulator: SimulatorStatus }> {
+  return request(`/api/matches/${encodeURIComponent(matchId)}/simulator`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+}
+
+export function controlSimulator(
+  matchId: string,
+  token: string,
+  payload: { paused?: boolean; intervalMs?: number; action?: "complete_over" | "reset" | "clear_chat" }
+): Promise<{ simulator: SimulatorStatus }> {
+  return request(`/api/matches/${encodeURIComponent(matchId)}/simulator`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+    body: JSON.stringify(payload),
   });
 }
 
@@ -109,6 +173,18 @@ export function postChatMessage(
     method: "POST",
     headers: { Authorization: `Bearer ${token}` },
     body: JSON.stringify({ text }),
+  });
+}
+
+export type ReactionKind = "heart" | "confetti" | "fire" | "clap";
+
+export function sendReaction(
+  matchId: string,
+  kind: ReactionKind
+): Promise<{ reaction: { id: string; kind: ReactionKind } }> {
+  return request(`/api/matches/${encodeURIComponent(matchId)}/react`, {
+    method: "POST",
+    body: JSON.stringify({ kind }),
   });
 }
 
