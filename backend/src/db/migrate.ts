@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import bcrypt from "bcryptjs";
 import { pool } from "./pool.js";
+import { saveCompletedMatchHistory } from "../services/ballEngine.js";
+import { computeMatchScorecard, type BallRecord } from "../services/scorecard.js";
 
 const MIGRATION_LOCK_KEY = 884210;
 
@@ -60,6 +62,47 @@ export async function runMigrations(): Promise<void> {
          ON CONFLICT (email) DO NOTHING`,
         [fanHash]
       );
+    }
+
+    // Backfill recent completed cycles already present in balls so Recent Matches isn't empty on deploy
+    const demoRes = await client.query<{
+      title: string;
+      team_a: string;
+      team_b: string;
+      cycle: number;
+    }>(`SELECT title, team_a, team_b, cycle FROM matches WHERE id = 'demo'`);
+    const demoRow = demoRes.rows[0];
+    if (demoRow && demoRow.cycle > 1) {
+      const prevCyclesRes = await client.query<{ cycle: number }>(
+        `SELECT DISTINCT b.cycle
+         FROM balls b
+         WHERE b.match_id = 'demo' AND b.cycle < $1
+           AND NOT EXISTS (
+             SELECT 1 FROM match_history h WHERE h.match_id = 'demo' AND h.cycle = b.cycle
+           )
+         ORDER BY b.cycle DESC
+         LIMIT 5`,
+        [demoRow.cycle]
+      );
+      for (const { cycle } of prevCyclesRes.rows) {
+        const ballsRes = await client.query<BallRecord>(
+          `SELECT * FROM balls WHERE match_id = 'demo' AND cycle = $1 ORDER BY seq ASC`,
+          [cycle]
+        );
+        const hasInn1 = ballsRes.rows.some((b) => b.innings === 1);
+        const hasInn2 = ballsRes.rows.some((b) => b.innings === 2);
+        if (hasInn1 && hasInn2) {
+          const scorecard = computeMatchScorecard(ballsRes.rows, 2);
+          await saveCompletedMatchHistory(client, {
+            matchId: "demo",
+            cycle,
+            title: demoRow.title,
+            teamA: demoRow.team_a,
+            teamB: demoRow.team_b,
+            scorecard,
+          });
+        }
+      }
     }
   } finally {
     await client.query("SELECT pg_advisory_unlock($1)", [MIGRATION_LOCK_KEY]).catch(() => {});
