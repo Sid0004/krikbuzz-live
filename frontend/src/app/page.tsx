@@ -2,9 +2,11 @@
 
 import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { MatchAnalytics } from "@/components/MatchAnalytics";
 import {
   askMatch,
   controlSimulator,
+  fetchBallsSince,
   fetchChatMessages,
   fetchLeaderboard,
   fetchMatches,
@@ -22,6 +24,7 @@ import {
   type SimulateBallOptions,
   type SimulatorStatus,
 } from "@/lib/api";
+import { getBallBadge } from "@/lib/ballUi";
 import type {
   BallRecord,
   ChatMessage,
@@ -35,7 +38,9 @@ import type {
 } from "@/lib/types";
 
 type WsStatus = "connecting" | "live" | "reconnecting" | "offline";
-type TabKey = "live" | "predict" | "chat" | "ask";
+type TabKey = "live" | "stats" | "predict" | "chat" | "ask";
+type LeftTabKey = "live" | "stats";
+type SideTabKey = "predict" | "chat" | "ask";
 type MomentKind = "four" | "six" | "wicket" | "fifty" | "century";
 
 const MOMENT_VIDEOS: Record<MomentKind, string> = {
@@ -56,27 +61,6 @@ interface SpeechRecognitionLike {
   stop: () => void;
 }
 
-function ballBadge(b: BallRecord, isDark: boolean): { label: string; cls: string } {
-  if (b.is_wicket) return { label: "W", cls: "bg-[#dc2626] text-white font-bold" };
-  if (b.extra_type === "wide") return { label: "Wd", cls: "bg-[#d97706] text-white font-semibold" };
-  if (b.extra_type === "no_ball") return { label: "Nb", cls: "bg-[#d97706] text-white font-semibold" };
-  if (b.runs_batter === 6) return { label: "6", cls: "bg-[#009270] text-white font-bold" };
-  if (b.runs_batter === 4) return { label: "4", cls: "bg-[#0284c7] text-white font-bold" };
-  const total = b.runs_batter + b.runs_extras;
-  if (total === 0) {
-    return {
-      label: "0",
-      cls: isDark ? "bg-[#1e293b] text-slate-300" : "bg-[#e5e7eb] text-[#4b5563]",
-    };
-  }
-  return {
-    label: String(total),
-    cls: isDark
-      ? "bg-[#334155] text-white font-semibold"
-      : "bg-[#d1d5db] text-[#111827] font-semibold",
-  };
-}
-
 export default function Home() {
   const [match, setMatch] = useState<MatchSummary | null>(null);
   const [scorecard, setScorecard] = useState<MatchScorecard | null>(null);
@@ -85,8 +69,16 @@ export default function Home() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<TabKey>("live");
+  const [leftTab, setLeftTab] = useState<LeftTabKey>("live");
+  const [sideTab, setSideTab] = useState<SideTabKey>("predict");
   const [showScoreTable, setShowScoreTable] = useState(false);
   const [scorecardInningsIdx, setScorecardInningsIdx] = useState<number>(0);
+  const [ballFilter, setBallFilter] = useState<"all" | "boundaries" | "wickets">("all");
+  const [catchUpText, setCatchUpText] = useState<string | null>(null);
+  const [catchUpLoading, setCatchUpLoading] = useState(false);
+  const [audioCommentary, setAudioCommentary] = useState(false);
+  const audioCommentaryRef = useRef(false);
+  audioCommentaryRef.current = audioCommentary;
 
   // Auth state
   const [user, setUser] = useState<User | null>(null);
@@ -119,8 +111,10 @@ export default function Home() {
   >([]);
   const chatListRef = useRef<HTMLDivElement | null>(null);
   const seenReactionsRef = useRef<Set<string>>(new Set());
-  const activeTabRef = useRef<TabKey>("live");
-  activeTabRef.current = activeTab;
+  const isChatVisibleRef = useRef(false);
+  isChatVisibleRef.current =
+    activeTab === "chat" ||
+    (typeof window !== "undefined" && window.innerWidth >= 1024 && sideTab === "chat");
   const recentScrollRef = useRef<HTMLDivElement | null>(null);
 
   // Ask AI state
@@ -235,14 +229,25 @@ export default function Home() {
   triggerReactionRef.current = triggerReactionVisual;
 
   useEffect(() => {
-    if (activeTab === "chat") {
+    const desktopChat =
+      typeof window !== "undefined" && window.innerWidth >= 1024 && sideTab === "chat";
+    if (activeTab === "chat" || desktopChat) {
       setUnreadChat(0);
       const el = chatListRef.current;
       if (el) {
         el.scrollTop = el.scrollHeight;
       }
     }
-  }, [chatMessages.length, activeTab]);
+  }, [chatMessages.length, activeTab, sideTab]);
+
+  function selectTab(key: TabKey) {
+    setActiveTab(key);
+    if (key === "live" || key === "stats") {
+      setLeftTab(key);
+    } else {
+      setSideTab(key);
+    }
+  }
 
   useEffect(() => {
     const el = recentScrollRef.current;
@@ -286,14 +291,23 @@ export default function Home() {
       cycleRef.current = demo.cycle ?? 1;
       setScorecard(demo.scorecard);
       setScorecardInningsIdx(Math.max(0, (demo.scorecard.innings?.length ?? 1) - 1));
-      const recent = demo.scorecard.recentBalls ?? [];
-      setBalls([...recent].reverse());
-      if (recent.length > 0) {
-        lastSeqRef.current = recent[recent.length - 1]!.seq;
+      let fullBalls = demo.scorecard.recentBalls ?? [];
+      try {
+        const allRes = await fetchBallsSince(demo.id, 0);
+        if (allRes.balls.length > 0) {
+          fullBalls = allRes.balls;
+        }
+      } catch {
+        // fallback to scorecard.recentBalls
+      }
+      const reversed = [...fullBalls].reverse();
+      setBalls(reversed);
+      if (fullBalls.length > 0) {
+        lastSeqRef.current = fullBalls[fullBalls.length - 1]!.seq;
       }
       localStorage.setItem(
         "kb_offline_snapshot",
-        JSON.stringify({ match: demo, scorecard: demo.scorecard, balls: [...recent].reverse() })
+        JSON.stringify({ match: demo, scorecard: demo.scorecard, balls: reversed.slice(0, 60) })
       );
     } catch (err) {
       const cached = localStorage.getItem("kb_offline_snapshot");
@@ -377,14 +391,14 @@ export default function Home() {
           } else {
             setBalls((prev) => {
               if (prev.some((x) => x.seq === b.seq)) return prev;
-              const next = [b, ...prev].slice(0, 60);
+              const next = [b, ...prev].slice(0, 200);
               if (msg.scorecard) {
                 localStorage.setItem(
                   "kb_offline_snapshot",
                   JSON.stringify({
                     match: matchRef.current,
                     scorecard: msg.scorecard,
-                    balls: next.slice(0, 20),
+                    balls: next.slice(0, 40),
                   })
                 );
               }
@@ -516,6 +530,12 @@ export default function Home() {
           setBalls((prev) =>
             prev.map((b) => (b.seq === msg.seq ? { ...b, commentary: msg.commentary! } : b))
           );
+          if (audioCommentaryRef.current && typeof window !== "undefined" && "speechSynthesis" in window) {
+            window.speechSynthesis.cancel();
+            const utter = new SpeechSynthesisUtterance(msg.commentary);
+            utter.rate = 1.05;
+            window.speechSynthesis.speak(utter);
+          }
         } else if (msg.type === "leaderboard" && msg.leaderboard) {
           setLeaderboard(msg.leaderboard);
           if (tokenRef.current) {
@@ -528,7 +548,7 @@ export default function Home() {
             if (prev.some((m) => m.id === msg.message!.id)) return prev;
             return [...prev, msg.message!].slice(-50);
           });
-          if (activeTabRef.current !== "chat") {
+          if (!isChatVisibleRef.current) {
             setUnreadChat((c) => Math.min(99, c + 1));
           }
         } else if (msg.type === "innings_summary" && msg.innings && msg.highlights) {
@@ -871,6 +891,31 @@ export default function Home() {
     rec.start();
   }
 
+  async function handleCatchMeUp() {
+    setCatchUpLoading(true);
+    try {
+      const { answer } = await askMatch(
+        "demo",
+        "Give the current match score, overs, top scorer, and leading bowler so far."
+      );
+      setCatchUpText(answer);
+    } catch {
+      setCatchUpText("Unable to load catch-up summary right now.");
+    } finally {
+      setCatchUpLoading(false);
+    }
+  }
+
+  function toggleAudioCommentary() {
+    setAudioCommentary((prev) => {
+      const next = !prev;
+      if (!next && typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+      return next;
+    });
+  }
+
   async function handleAsk(questionText?: string) {
     const q = (questionText ?? askInput).trim();
     if (!q) return;
@@ -893,10 +938,10 @@ export default function Home() {
     const idx = keys.indexOf(currentKey);
     if (e.key === "ArrowRight") {
       e.preventDefault();
-      setActiveTab(keys[(idx + 1) % keys.length]!);
+      selectTab(keys[(idx + 1) % keys.length]!);
     } else if (e.key === "ArrowLeft") {
       e.preventDefault();
-      setActiveTab(keys[(idx - 1 + keys.length) % keys.length]!);
+      selectTab(keys[(idx - 1 + keys.length) % keys.length]!);
     }
   }
 
@@ -920,7 +965,7 @@ export default function Home() {
     scorecard?.innings?.[scorecardInningsIdx] ?? scorecard?.current ?? null;
 
   return (
-    <div className={`min-h-screen pb-3 transition-colors ${pageBg}`}>
+    <div className={`min-h-screen pb-20 lg:pb-6 transition-colors ${pageBg}`}>
       {/* Header */}
       <header
         className={`sticky top-0 z-30 border-b transition-colors ${
@@ -1142,46 +1187,11 @@ export default function Home() {
           )}
         </div>
 
-        {/* Sub-header Match Title + Mobile Tabs */}
-        <div className={`border-t px-4 pt-2 sm:px-6 lg:hidden ${borderCol}`}>
-          <div className={`truncate pb-1.5 text-xs font-medium ${mutedText}`}>
+        {/* Sub-header Match Title (mobile) */}
+        <div className={`border-t px-4 py-1.5 sm:px-6 lg:hidden ${borderCol}`}>
+          <div className={`truncate text-xs font-medium ${mutedText}`}>
             {match?.title ?? "India vs Australia — T20 Live Demo"}
           </div>
-          <nav role="tablist" aria-label="Match sections" className="grid grid-cols-4">
-            {(
-              [
-                ["live", "Live"],
-                ["predict", "Predict"],
-                ["chat", "Chat"],
-                ["ask", "Ask AI"],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                role="tab"
-                id={`mobile-tab-${key}`}
-                aria-selected={activeTab === key}
-                aria-controls={`panel-${key}`}
-                onKeyDown={(e) => handleTabKeyDown(e, ["live", "predict", "chat", "ask"], key)}
-                onClick={() => setActiveTab(key)}
-                className={`border-b-3 py-2 text-xs font-bold transition active:scale-[0.98] ${
-                  activeTab === key
-                    ? "border-[#2563eb] text-[#3b82f6]"
-                    : `border-transparent ${mutedText}`
-                }`}
-              >
-                <span className="inline-flex items-center gap-1">
-                  {label}
-                  {key === "chat" && unreadChat > 0 && (
-                    <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#10b981] px-1 text-[10px] font-bold text-white">
-                      {unreadChat}
-                    </span>
-                  )}
-                </span>
-              </button>
-            ))}
-          </nav>
         </div>
       </header>
 
@@ -1645,7 +1655,7 @@ export default function Home() {
                       <span className={`text-xs ${mutedText}`}>No balls bowled yet</span>
                     ) : (
                       currentInningsRecentBalls.map((b, idx) => {
-                        const badge = ballBadge(b, isDark);
+                        const badge = getBallBadge(b, isDark);
                         const isLatest = idx === currentInningsRecentBalls.length - 1;
                         const hideOnNarrowMobile = idx < currentInningsRecentBalls.length - 6;
                         const prevBall = idx > 0 ? currentInningsRecentBalls[idx - 1] : null;
@@ -1925,17 +1935,86 @@ export default function Home() {
 
         {/* Responsive 2-column grid on desktop (lg:), single column on mobile */}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start">
-          {/* Left Column (7/12): Live Feed */}
+          {/* Left Column (7/12): Live Feed or Match Analytics */}
           <div
-            id="panel-live"
+            id={leftTab === "stats" ? "panel-stats" : "panel-live"}
             role="tabpanel"
-            aria-labelledby="mobile-tab-live"
-            className={`${activeTab === "live" ? "block" : "hidden"} lg:col-span-7 lg:block`}
+            aria-labelledby={leftTab === "stats" ? "mobile-tab-stats" : "mobile-tab-live"}
+            className={`${
+              activeTab === "live" || activeTab === "stats" ? "flex" : "hidden"
+            } flex-col gap-3 lg:col-span-7 lg:flex`}
           >
+            {/* Desktop Main View Switcher */}
+            <div
+              role="tablist"
+              aria-label="Match centre view"
+              className={`hidden lg:grid lg:grid-cols-2 p-1 ${cardCls}`}
+            >
+              {(
+                [
+                  ["live", "Ball by ball"],
+                  ["stats", "Analytics & Over Grid"],
+                ] as const
+              ).map(([key, label]) => {
+                const selected = leftTab === key;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    onKeyDown={(e) => handleTabKeyDown(e, ["live", "stats"], key)}
+                    onClick={() => selectTab(key)}
+                    className={`rounded-md py-2 text-xs font-bold transition active:scale-[0.98] ${
+                      selected
+                        ? "bg-[#009270] text-white"
+                        : `${mutedText} hover:opacity-80`
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {leftTab === "stats" ? (
+              <MatchAnalytics
+                match={match}
+                scorecard={scorecard}
+                balls={balls}
+                inningsSummary={inningsSummary}
+                isDark={isDark}
+              />
+            ) : (
             <section className={`p-4 ${cardCls}`}>
-              <div className={`mb-3 flex items-center justify-between gap-2 border-b pb-2 ${borderCol}`}>
-                <h2 className="truncate text-sm font-bold">Commentary</h2>
-                <div className="flex shrink-0 items-center gap-3 whitespace-nowrap">
+              <div className="mb-2.5 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <svg
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="#10b981"
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                    aria-hidden="true"
+                  >
+                    <line x1="4" y1="9" x2="4" y2="15" />
+                    <line x1="9" y1="5" x2="9" y2="19" />
+                    <line x1="14" y1="8" x2="14" y2="16" />
+                    <line x1="19" y1="4" x2="19" y2="20" />
+                  </svg>
+                  <h2 className="truncate text-sm font-bold">Ball by ball</h2>
+                </div>
+                <div className="flex shrink-0 items-center gap-2.5 whitespace-nowrap">
+                  <button
+                    type="button"
+                    disabled={catchUpLoading}
+                    onClick={handleCatchMeUp}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-[#10b981] hover:underline disabled:opacity-50"
+                  >
+                    <span>{catchUpLoading ? "Loading..." : "Catch me up"}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => setShowScoreTable((v) => !v)}
@@ -1946,6 +2025,69 @@ export default function Home() {
                   <span className={`font-mono text-xs ${mutedText}`}>#{lastSeqRef.current}</span>
                 </div>
               </div>
+
+              {/* Action Strip: Filter + Listen Toggle */}
+              <div className={`mb-3 flex flex-wrap items-center justify-between gap-2 border-b pb-2.5 ${borderCol}`}>
+                <div className="flex items-center gap-1.5">
+                  {(
+                    [
+                      ["all", "All balls"],
+                      ["boundaries", "4s & 6s"],
+                      ["wickets", "Wickets"],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setBallFilter(key)}
+                      className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
+                        ballFilter === key
+                          ? isDark
+                            ? "border-[#10b981]/50 bg-[#10b981]/15 text-[#10b981]"
+                            : "border-[#009270]/40 bg-[#ecfdf5] text-[#009270]"
+                          : `${borderCol} ${mutedText} hover:opacity-80`
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={toggleAudioCommentary}
+                  aria-pressed={audioCommentary}
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
+                    audioCommentary
+                      ? "border-[#2563eb] bg-[#2563eb]/15 text-[#3b82f6]"
+                      : `${borderCol} ${mutedText}`
+                  }`}
+                >
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M3 18v-6a9 9 0 0 1 18 0v6" />
+                    <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
+                  </svg>
+                  <span>{audioCommentary ? "Listening" : "Listen"}</span>
+                </button>
+              </div>
+
+              {catchUpText && (
+                <div className={`kb-slide-in mb-3 flex items-start justify-between gap-2 rounded-md border p-2.5 text-xs ${subSurface}`}>
+                  <div className="space-y-0.5">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-[#10b981]">
+                      AI Catch-Up
+                    </div>
+                    <p className="leading-relaxed">{catchUpText}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCatchUpText(null)}
+                    aria-label="Dismiss catch-up"
+                    className={`shrink-0 text-xs font-bold ${mutedText} hover:opacity-80`}
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
 
               {showScoreTable && activeScorecardInnings && (
                 <div className={`mb-4 space-y-3 rounded-md border p-3 text-xs ${subSurface}`}>
@@ -2000,70 +2142,99 @@ export default function Home() {
                 </div>
               )}
 
-              {balls.length === 0 ? (
-                <p className={`py-8 text-center text-sm ${mutedText}`}>
-                  Waiting for the next delivery...
-                </p>
-              ) : (
-                <ul className={`divide-y ${divideCol}`}>
-                  {balls.map((b, idx) => {
-                    const badge = ballBadge(b, isDark);
-                    const accentCls = b.is_wicket
-                      ? "border-l-2 border-l-[#dc2626] pl-2.5"
-                      : b.runs_batter === 6
-                      ? "border-l-2 border-l-[#009270] pl-2.5"
-                      : b.runs_batter === 4
-                      ? "border-l-2 border-l-[#0284c7] pl-2.5"
-                      : "";
-                    return (
-                      <li
-                        key={b.seq}
-                        className={`flex items-start gap-3 py-3 ${accentCls} ${idx === 0 ? "kb-slide-in" : ""}`}
-                      >
-                        <div className="flex flex-col items-center gap-1">
-                          <span className={`font-mono text-xs font-semibold tabular-nums ${secondaryText}`}>
-                            {b.over_num - 1}.{b.ball_in_over}
-                          </span>
-                          <span
-                            className={`inline-flex h-6 w-6 items-center justify-center rounded-full font-mono text-[11px] ${badge.cls}`}
-                          >
-                            {badge.label}
-                          </span>
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className={`flex items-center justify-between text-xs ${mutedText}`}>
-                            <span className="font-semibold">
-                              {b.bowler} to {b.batsman}
-                            </span>
-                            <span className="font-mono text-[11px]">#{b.seq}</span>
+              {(() => {
+                const filteredBalls = balls.filter((b) => {
+                  if (ballFilter === "boundaries") return b.runs_batter === 4 || b.runs_batter === 6;
+                  if (ballFilter === "wickets") return b.is_wicket;
+                  return true;
+                });
+
+                if (balls.length === 0) {
+                  return (
+                    <p className={`py-8 text-center text-sm ${mutedText}`}>
+                      Waiting for the next delivery...
+                    </p>
+                  );
+                }
+
+                if (filteredBalls.length === 0) {
+                  return (
+                    <p className={`py-8 text-center text-xs ${mutedText}`}>
+                      No {ballFilter === "wickets" ? "wickets" : "boundaries"} recorded in recent feed yet.
+                    </p>
+                  );
+                }
+
+                return (
+                  <ul className={`divide-y ${divideCol}`}>
+                    {filteredBalls.map((b, idx) => {
+                      const badge = getBallBadge(b, isDark);
+                      const prevBall = idx > 0 ? filteredBalls[idx - 1] : null;
+                      const showInningsHeader = idx === 0 || (prevBall && prevBall.innings !== b.innings);
+                      const innTeamName = b.innings === 2 ? teamB : teamA;
+                      return (
+                        <li key={b.seq} className={idx === 0 ? "kb-slide-in" : ""}>
+                          {showInningsHeader && (
+                            <div
+                              className={`mb-1 rounded px-2.5 py-1 text-[11px] font-bold tracking-wide ${
+                                isDark
+                                  ? "bg-white/5 text-slate-300"
+                                  : "bg-[#f1f5f9] text-[#334155]"
+                              }`}
+                            >
+                              {innTeamName} innings (Inn {b.innings})
+                            </div>
+                          )}
+                          <div className="flex items-start gap-3 py-2.5">
+                            <div className="flex w-16 shrink-0 items-center justify-between gap-1.5 pt-0.5">
+                              <span className={`font-mono text-xs font-semibold tabular-nums ${mutedText}`}>
+                                {b.over_num - 1}.{b.ball_in_over}
+                              </span>
+                              <span
+                                className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full font-mono text-xs ${badge.cls}`}
+                              >
+                                {badge.label}
+                              </span>
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-2 text-xs">
+                                <span className="truncate font-bold">
+                                  {b.bowler} to {b.batsman}
+                                </span>
+                                <span className={`shrink-0 font-mono text-[10px] ${mutedText}`}>
+                                  #{b.seq}
+                                </span>
+                              </div>
+                              <p className={`mt-0.5 text-sm leading-snug ${secondaryText}`}>
+                                {b.commentary ??
+                                  (b.is_wicket
+                                    ? `OUT! ${b.batsman} (${b.wicket_type ?? "wicket"})`
+                                    : b.extra_type !== "none"
+                                    ? `${b.extra_type.replace("_", " ")} (+${b.runs_batter + b.runs_extras})`
+                                    : b.runs_batter === 6
+                                    ? `SIX! ${b.batsman} launches it over the ropes!`
+                                    : b.runs_batter === 4
+                                    ? `FOUR! ${b.batsman} finds the boundary.`
+                                    : b.runs_batter === 0
+                                    ? `Dot ball, solid defense from ${b.batsman}.`
+                                    : `${b.runs_batter} run${b.runs_batter > 1 ? "s" : ""} taken.`)}
+                              </p>
+                            </div>
                           </div>
-                          <p className="mt-0.5 text-sm leading-snug opacity-90">
-                            {b.commentary ??
-                              (b.is_wicket
-                                ? `OUT! ${b.batsman} (${b.wicket_type ?? "wicket"})`
-                                : b.extra_type !== "none"
-                                ? `${b.extra_type.replace("_", " ")} (+${b.runs_batter + b.runs_extras})`
-                                : b.runs_batter === 6
-                                ? `SIX! ${b.batsman} launches it over the ropes!`
-                                : b.runs_batter === 4
-                                ? `FOUR! ${b.batsman} finds the boundary.`
-                                : b.runs_batter === 0
-                                ? `Dot ball, solid defense from ${b.batsman}.`
-                                : `${b.runs_batter} run${b.runs_batter > 1 ? "s" : ""} taken.`)}
-                          </p>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                );
+              })()}
             </section>
+            )}
           </div>
 
           {/* Right Column (5/12): Predict / Chat / Ask AI */}
           <div
             className={`${
-              activeTab === "live" ? "hidden lg:flex" : "flex"
+              activeTab === "live" || activeTab === "stats" ? "hidden lg:flex" : "flex"
             } flex-col gap-3 lg:col-span-5 lg:sticky lg:top-16`}
           >
             {/* Desktop Sidebar Tabs */}
@@ -2079,7 +2250,7 @@ export default function Home() {
                   ["ask", "Ask AI"],
                 ] as const
               ).map(([key, label]) => {
-                const selected = activeTab === key || (activeTab === "live" && key === "predict");
+                const selected = sideTab === key;
                 return (
                   <button
                     key={key}
@@ -2088,7 +2259,7 @@ export default function Home() {
                     aria-selected={selected}
                     aria-controls={`panel-${key}`}
                     onKeyDown={(e) => handleTabKeyDown(e, ["predict", "chat", "ask"], key)}
-                    onClick={() => setActiveTab(key)}
+                    onClick={() => selectTab(key)}
                     className={`rounded-md py-2 text-xs font-bold transition active:scale-[0.98] ${
                       selected
                         ? "bg-[#2563eb] text-white"
@@ -2109,11 +2280,11 @@ export default function Home() {
             </nav>
 
             {/* Predict & Leaderboard */}
-            {(activeTab === "predict" || activeTab === "live") && (
+            {sideTab === "predict" && (
               <div
                 id="panel-predict"
                 role="tabpanel"
-                className={`${activeTab === "live" ? "hidden lg:flex" : "flex"} flex-col gap-3`}
+                className="flex flex-col gap-3"
               >
                 <section className={`p-4 ${cardCls}`}>
                   <div className="mb-2 flex items-center justify-between">
@@ -2228,7 +2399,7 @@ export default function Home() {
             )}
 
             {/* Fan Chat */}
-            {activeTab === "chat" && (
+            {sideTab === "chat" && (
               <section id="panel-chat" role="tabpanel" className={`flex flex-col gap-2.5 p-3.5 ${cardCls}`}>
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -2481,7 +2652,7 @@ export default function Home() {
             )}
 
             {/* Ask the Match */}
-            {activeTab === "ask" && (
+            {sideTab === "ask" && (
               <section id="panel-ask" role="tabpanel" className={`flex flex-col gap-3 p-4 ${cardCls}`}>
                 <div>
                   <h2 className="text-sm font-bold">Ask the Match (Grounded AI)</h2>
@@ -2572,6 +2743,109 @@ export default function Home() {
           </div>
         </div>
       </main>
+
+      {/* Mobile Fixed Bottom Navigation Bar */}
+      <nav
+        role="tablist"
+        aria-label="Mobile match navigation"
+        className={`fixed bottom-0 inset-x-0 z-30 grid grid-cols-5 border-t backdrop-blur-md lg:hidden ${
+          isDark
+            ? "border-[#232b3b] bg-[#131822]/95 text-slate-300"
+            : "border-[#e2e8f0] bg-white/95 text-[#475569]"
+        }`}
+      >
+        {(
+          [
+            {
+              key: "live" as const,
+              label: "Feed",
+              icon: (
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <line x1="8" y1="6" x2="21" y2="6" />
+                  <line x1="8" y1="12" x2="21" y2="12" />
+                  <line x1="8" y1="18" x2="21" y2="18" />
+                  <line x1="3" y1="6" x2="3.01" y2="6" />
+                  <line x1="3" y1="12" x2="3.01" y2="12" />
+                  <line x1="3" y1="18" x2="3.01" y2="18" />
+                </svg>
+              ),
+            },
+            {
+              key: "stats" as const,
+              label: "Stats",
+              icon: (
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <line x1="18" y1="20" x2="18" y2="10" />
+                  <line x1="12" y1="20" x2="12" y2="4" />
+                  <line x1="6" y1="20" x2="6" y2="14" />
+                </svg>
+              ),
+            },
+            {
+              key: "predict" as const,
+              label: "Predict",
+              icon: (
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10" />
+                  <circle cx="12" cy="12" r="6" />
+                  <circle cx="12" cy="12" r="2" />
+                </svg>
+              ),
+            },
+            {
+              key: "chat" as const,
+              label: "Chat",
+              icon: (
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                </svg>
+              ),
+            },
+            {
+              key: "ask" as const,
+              label: "Ask AI",
+              icon: (
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                  <line x1="12" y1="19" x2="12" y2="22" />
+                </svg>
+              ),
+            },
+          ] as const
+        ).map((tab) => {
+          const isSelected = activeTab === tab.key;
+          return (
+            <button
+              key={tab.key}
+              type="button"
+              role="tab"
+              id={`mobile-tab-${tab.key}`}
+              aria-selected={isSelected}
+              aria-controls={`panel-${tab.key}`}
+              onKeyDown={(e) => handleTabKeyDown(e, ["live", "stats", "predict", "chat", "ask"], tab.key)}
+              onClick={() => selectTab(tab.key)}
+              className={`relative flex flex-col items-center justify-center gap-0.5 py-2 text-[11px] font-semibold transition active:scale-95 ${
+                isSelected
+                  ? isDark
+                    ? "text-[#10b981]"
+                    : "text-[#2563eb]"
+                  : mutedText
+              }`}
+            >
+              <span className="relative">
+                {tab.icon}
+                {tab.key === "chat" && unreadChat > 0 && (
+                  <span className="absolute -right-2.5 -top-1 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#10b981] px-1 text-[9px] font-bold text-white">
+                    {unreadChat}
+                  </span>
+                )}
+              </span>
+              <span>{tab.label}</span>
+            </button>
+          );
+        })}
+      </nav>
     </div>
   );
 }

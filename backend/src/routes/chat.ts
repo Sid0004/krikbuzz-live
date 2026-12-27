@@ -32,17 +32,34 @@ return 1
 
 const localChatBuckets = new Map<string, number[]>();
 
-function checkLocalChatRateLimit(userId: string): boolean {
+function pruneBucketMap(map: Map<string, number[]>, cutoff: number) {
+  if (map.size <= 5000) return;
+  for (const [k, v] of map) {
+    if (v.length === 0 || v[v.length - 1]! <= cutoff) map.delete(k);
+  }
+}
+
+function checkSlidingLimit(
+  map: Map<string, number[]>,
+  key: string,
+  max: number,
+  windowMs: number
+): boolean {
   const now = Date.now();
-  const windowStart = now - RATE_LIMIT_WINDOW_MS;
-  const recent = (localChatBuckets.get(userId) ?? []).filter((t) => t > windowStart);
-  if (recent.length >= RATE_LIMIT_MAX) {
-    localChatBuckets.set(userId, recent);
+  const cutoff = now - windowMs;
+  const recent = (map.get(key) ?? []).filter((t) => t > cutoff);
+  if (recent.length >= max) {
+    map.set(key, recent);
     return false;
   }
   recent.push(now);
-  localChatBuckets.set(userId, recent);
+  map.set(key, recent);
+  pruneBucketMap(map, cutoff);
   return true;
+}
+
+function checkLocalChatRateLimit(userId: string): boolean {
+  return checkSlidingLimit(localChatBuckets, userId, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_MS);
 }
 
 async function checkChatRateLimit(userId: string): Promise<boolean> {
@@ -156,11 +173,18 @@ chatAndAskRouter.post("/matches/:id/chat", requireAuth, async (req: AuthRequest,
   }
 });
 
+const localAskBuckets = new Map<string, number[]>();
+
 chatAndAskRouter.post("/matches/:id/ask", async (req, res) => {
   try {
     const matchId = String(req.params.id);
     if (!MATCH_ID_RE.test(matchId)) {
       res.status(400).json({ error: "Invalid match ID" });
+      return;
+    }
+    const ip = req.ip || req.socket.remoteAddress || "unknown";
+    if (!checkSlidingLimit(localAskBuckets, ip, 30, 60_000)) {
+      res.status(429).json({ error: "Too many questions, please wait a moment" });
       return;
     }
     const rawQuestion = typeof req.body?.question === "string" ? req.body.question : "";
@@ -199,14 +223,11 @@ chatAndAskRouter.post("/matches/:id/react", async (req, res) => {
     }
 
     const ip = req.ip || req.socket.remoteAddress || "unknown";
-    const now = Date.now();
-    const recent = (localReactionBuckets.get(ip) ?? []).filter((t) => t > now - 10_000);
-    if (recent.length >= 25) {
+    if (!checkSlidingLimit(localReactionBuckets, ip, 25, 10_000)) {
       res.status(429).json({ error: "Too many reactions, slow down slightly" });
       return;
     }
-    recent.push(now);
-    localReactionBuckets.set(ip, recent);
+    const now = Date.now();
 
     const matchCheck = await pool.query(`SELECT id FROM matches WHERE id = $1`, [matchId]);
     if (matchCheck.rowCount === 0) {

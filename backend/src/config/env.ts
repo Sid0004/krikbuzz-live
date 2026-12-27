@@ -21,3 +21,20 @@ export const env = {
   corsOrigin: process.env.CORS_ORIGIN ?? "http://localhost:3000",
 };
 
+// Dev-only LAN origin helper (disabled automatically when NODE_ENV=production)
+const LAN_ORIGIN_RE =
+  /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$/;
+
+export function isAllowedCorsOrigin(origin: string | undefined): boolean {
+  if (!origin) return true;
+  const configured = env.corsOrigin
+    .split(",")
+    .map((o) => o.trim())
+    .filter(Boolean);
+  if (configured.includes(origin)) return true;
+  if (process.env.NODE_ENV !== "production" && LAN_ORIGIN_RE.test(origin)) {
+    return true;
+  }
+  return false;
+}
+

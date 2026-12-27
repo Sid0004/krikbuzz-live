@@ -1,5 +1,6 @@
 import type { Server as HttpServer } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
+import { isAllowedCorsOrigin } from "../config/env.js";
 import { pool } from "../db/pool.js";
 import { redisSub } from "../redis/client.js";
 import { localMatchBus } from "../services/ballEngine.js";
@@ -16,6 +17,9 @@ interface ClientState {
 
 const MATCH_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const MAX_PENDING_LIVE = 500;
+const MAX_WS_PER_IP = 200;
+
+const ipConnectionCounts = new Map<string, number>();
 
 const matchClients = new Map<string, Set<ClientState>>();
 const redisSubPromises = new Map<string, Promise<void>>();
@@ -130,9 +134,36 @@ export function attachWebSocketHub(server: HttpServer): WebSocketServer {
   }
 
   wss.on("connection", async (ws, req) => {
+    const origin = req.headers.origin;
+    if (process.env.NODE_ENV === "production" && origin && !isAllowedCorsOrigin(origin)) {
+      ws.close(1008, "Origin not allowed");
+      return;
+    }
+
+    const forwarded = req.headers["x-forwarded-for"];
+    const clientIp =
+      (typeof forwarded === "string" ? forwarded.split(",")[0]?.trim() : undefined) ||
+      req.socket.remoteAddress ||
+      "unknown";
+    const activeForIp = ipConnectionCounts.get(clientIp) ?? 0;
+    if (activeForIp >= MAX_WS_PER_IP) {
+      ws.close(1008, "Too many concurrent WebSocket connections");
+      return;
+    }
+    ipConnectionCounts.set(clientIp, activeForIp + 1);
+    let releasedIp = false;
+    const releaseIp = () => {
+      if (releasedIp) return;
+      releasedIp = true;
+      const cur = ipConnectionCounts.get(clientIp) ?? 1;
+      if (cur <= 1) ipConnectionCounts.delete(clientIp);
+      else ipConnectionCounts.set(clientIp, cur - 1);
+    };
+
     const url = new URL(req.url ?? "/ws", `http://${req.headers.host ?? "localhost"}`);
     const matchId = url.searchParams.get("matchId") ?? "demo";
     if (!MATCH_ID_RE.test(matchId)) {
+      releaseIp();
       ws.close(1008, "Invalid matchId");
       return;
     }
@@ -153,11 +184,17 @@ export function attachWebSocketHub(server: HttpServer): WebSocketServer {
       client.isAlive = true;
     });
 
+    ws.on("message", () => {
+      // Broadcast-only socket; ignore unexpected client frames
+    });
+
     ws.on("close", () => {
+      releaseIp();
       removeClient(client);
     });
 
     ws.on("error", () => {
+      releaseIp();
       removeClient(client);
     });
 

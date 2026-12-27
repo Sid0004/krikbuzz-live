@@ -1,7 +1,7 @@
 import http from "node:http";
 import express, { type NextFunction, type Request, type Response } from "express";
 import cors from "cors";
-import { env } from "./config/env.js";
+import { env, isAllowedCorsOrigin } from "./config/env.js";
 import { pool } from "./db/pool.js";
 import { runMigrations } from "./db/migrate.js";
 import { connectRedis, redis, redisPub, redisSub } from "./redis/client.js";
@@ -15,31 +15,20 @@ import { startDemoSimulator, stopDemoSimulator } from "./services/simulator.js";
 import { registerAiHooks } from "./services/ballEngine.js";
 import { generateBallCommentary, generateInningsSummary } from "./services/ai.js";
 
-// Dev-only LAN origin helper (disabled automatically when NODE_ENV=production)
-const LAN_ORIGIN_RE =
-  /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$/;
-
-function isAllowedCorsOrigin(origin: string | undefined): boolean {
-  if (!origin) return true;
-  const configured = env.corsOrigin
-    .split(",")
-    .map((o) => o.trim())
-    .filter(Boolean);
-  if (configured.includes(origin)) return true;
-  if (process.env.NODE_ENV !== "production" && LAN_ORIGIN_RE.test(origin)) {
-    return true;
-  }
-  return false;
-}
-
 export function createApp() {
   const app = express();
   app.disable("x-powered-by");
   app.set("trust proxy", 1);
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Frame-Options", "DENY");
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    res.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
+    res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+    if (req.secure || req.headers["x-forwarded-proto"] === "https") {
+      res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    }
     next();
   });
   app.use(
@@ -48,7 +37,7 @@ export function createApp() {
         if (isAllowedCorsOrigin(origin)) {
           callback(null, true);
         } else {
-          callback(new Error("CORS origin not allowed"));
+          callback(Object.assign(new Error("CORS origin not allowed"), { status: 403 }));
         }
       },
       credentials: true,
@@ -69,6 +58,10 @@ export function createApp() {
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof SyntaxError && "status" in err && (err as { status?: number }).status === 400) {
       res.status(400).json({ error: "Invalid JSON payload" });
+      return;
+    }
+    if (err instanceof Error && "status" in err && (err as { status?: number }).status === 403) {
+      res.status(403).json({ error: err.message });
       return;
     }
     console.error("[express] unhandled error:", err);
