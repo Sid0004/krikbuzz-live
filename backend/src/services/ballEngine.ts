@@ -240,6 +240,90 @@ export async function emitBallSideEffects(
     });
   }
 
+  if (nextStatus === "completed") {
+    try {
+      const mRes = await pool.query<{ title: string; team_a: string; team_b: string }>(
+        `SELECT title, team_a, team_b FROM matches WHERE id = $1`,
+        [matchId]
+      );
+      const mRow = mRes.rows[0];
+      const inn1 = scorecard.innings[0];
+      const inn2 = scorecard.innings[1];
+      if (mRow && inn1 && inn2) {
+        let resultText = "Match Tied!";
+        if (inn2.runs > inn1.runs) {
+          resultText = `${mRow.team_b} won by ${Math.max(1, 10 - inn2.wickets)} wicket(s)`;
+        } else if (inn1.runs > inn2.runs) {
+          resultText = `${mRow.team_a} won by ${inn1.runs - inn2.runs} run(s)`;
+        }
+
+        const allBatters = scorecard.innings.flatMap((i) => i.batters ?? []);
+        const topBat = [...allBatters].sort((a, b) => b.runs - a.runs)[0];
+        const topBatStr = topBat ? `${topBat.name} ${topBat.runs}(${topBat.balls})` : null;
+
+        const allBowlers = scorecard.innings.flatMap((i) => i.bowlers ?? []);
+        const topBowl = [...allBowlers].sort(
+          (a, b) => b.wickets - a.wickets || a.runsConceded - b.runsConceded
+        )[0];
+        const topBowlStr = topBowl
+          ? `${topBowl.name} ${topBowl.wickets}/${topBowl.runsConceded}`
+          : null;
+
+        await pool.query(
+          `INSERT INTO match_history (
+            match_id, cycle, title, team_a, team_b,
+            inn1_runs, inn1_wickets, inn1_overs,
+            inn2_runs, inn2_wickets, inn2_overs,
+            result_text, top_batter, top_bowler, scorecard_json
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb)
+          ON CONFLICT (match_id, cycle) DO NOTHING`,
+          [
+            matchId,
+            cycle,
+            mRow.title,
+            mRow.team_a,
+            mRow.team_b,
+            inn1.runs,
+            inn1.wickets,
+            inn1.overs,
+            inn2.runs,
+            inn2.wickets,
+            inn2.overs,
+            resultText,
+            topBatStr,
+            topBowlStr,
+            JSON.stringify(scorecard),
+          ]
+        );
+
+        await pool.query(
+          `DELETE FROM match_history
+           WHERE match_id = $1 AND id NOT IN (
+             SELECT id FROM match_history WHERE match_id = $1 ORDER BY cycle DESC LIMIT 12
+           )`,
+          [matchId]
+        );
+
+        const histRes = await pool.query(
+          `SELECT id, match_id, cycle, title, team_a, team_b,
+                  inn1_runs, inn1_wickets, inn1_overs,
+                  inn2_runs, inn2_wickets, inn2_overs,
+                  result_text, top_batter, top_bowler, completed_at
+           FROM match_history WHERE match_id = $1 ORDER BY cycle DESC LIMIT 10`,
+          [matchId]
+        );
+
+        await publishMatchEvent(matchId, {
+          type: "match_history",
+          matchId,
+          recentMatches: histRes.rows,
+        });
+      }
+    } catch (err) {
+      console.error("[history] failed to save completed match:", err);
+    }
+  }
+
   return { ball, scorecard, overCompleted, inningsCompleted, matchStatus: nextStatus, cycle };
 }
 

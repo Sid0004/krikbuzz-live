@@ -2,7 +2,9 @@
 
 import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Mic, MicOff } from "lucide-react";
 import { MatchAnalytics } from "@/components/MatchAnalytics";
+import { RecentMatchesCard } from "@/components/RecentMatchesCard";
 import { useTheme } from "@/components/ThemeProvider";
 import { AnimatedThemeToggler } from "@/components/ui/animated-theme-toggler";
 import {
@@ -32,6 +34,7 @@ import type {
   ChatMessage,
   InningsSummaryItem,
   LeaderboardEntry,
+  MatchHistoryItem,
   MatchScorecard,
   MatchSummary,
   PredictionBucket,
@@ -127,11 +130,19 @@ export default function Home() {
   const [askHistory, setAskHistory] = useState<Array<{ q: string; a: string }>>([]);
   const [askLoading, setAskLoading] = useState(false);
   const [listening, setListening] = useState(false);
+  const speechRecRef = useRef<SpeechRecognitionLike | null>(null);
 
-  // Bonus: Wicket Alerts & Offline PWA + Theme
+  // Bonus: Wicket Alerts, Recent Matches, Toast & Offline PWA + Theme
   const [alertsEnabled, setAlertsEnabled] = useState(false);
   const alertsEnabledRef = useRef(false);
   alertsEnabledRef.current = alertsEnabled;
+  const [recentMatches, setRecentMatches] = useState<MatchHistoryItem[]>([]);
+  const [toast, setToast] = useState<{
+    title: string;
+    body?: string;
+    tone?: "info" | "wicket" | "warn";
+  } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { theme } = useTheme();
 
   // Innings Summary (G2) & Broadcast Event Flash
@@ -164,8 +175,8 @@ export default function Home() {
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }
-    if (typeof Notification !== "undefined" && Notification.permission === "granted") {
-      setAlertsEnabled(localStorage.getItem("kb_wicket_alerts") === "1");
+    if (localStorage.getItem("kb_wicket_alerts") === "1") {
+      setAlertsEnabled(true);
     }
 
     const savedToken = localStorage.getItem("kb_token");
@@ -255,6 +266,40 @@ export default function Home() {
       el.scrollTo({ left: el.scrollWidth, behavior: "smooth" });
     }
   }, [balls.length]);
+
+  const showToast = useCallback(
+    (title: string, body?: string, tone: "info" | "wicket" | "warn" = "info") => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      setToast({ title, body, tone });
+      toastTimerRef.current = setTimeout(() => {
+        setToast(null);
+      }, 4000);
+    },
+    []
+  );
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
+
+  const sendBrowserNotification = useCallback(async (title: string, body: string) => {
+    if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+    try {
+      if ("serviceWorker" in navigator) {
+        const reg = await Promise.race([
+          navigator.serviceWorker.ready,
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 600)),
+        ]);
+        if (reg && "showNotification" in reg) {
+          await reg.showNotification(title, { body, icon: "/icon.svg" });
+          return;
+        }
+      }
+      new Notification(title, { body, icon: "/icon.svg" });
+    } catch {
+      // fallback silently to in-app toast already shown
+    }
+  }, []);
+  const sendNotifRef = useRef(sendBrowserNotification);
+  sendNotifRef.current = sendBrowserNotification;
 
   const speakCommentary = useCallback((rawText: string) => {
     if (
@@ -362,6 +407,9 @@ export default function Home() {
       if (demo.summaries && demo.summaries.length > 0) {
         setInningsSummary(demo.summaries[demo.summaries.length - 1]!);
       }
+      if (demo.recentMatches) {
+        setRecentMatches(demo.recentMatches);
+      }
       let fullBalls = demo.scorecard.recentBalls ?? [];
       try {
         const allRes = await fetchBallsSince(demo.id, 0);
@@ -442,6 +490,7 @@ export default function Home() {
           reaction?: { id: string; kind: ReactionKind };
           innings?: number;
           highlights?: string[];
+          recentMatches?: MatchHistoryItem[];
         };
 
         if (msg.type === "ball" && msg.ball) {
@@ -595,17 +644,13 @@ export default function Home() {
             flashTimerRef.current = setTimeout(() => setEventFlash(null), 2500);
           }
 
-          if (
-            b.is_wicket &&
-            alertsEnabledRef.current &&
-            typeof Notification !== "undefined" &&
-            Notification.permission === "granted"
-          ) {
-            new Notification(`WICKET! ${b.batsman} (${b.wicket_type ?? "out"})`, {
-              body: `${b.bowler} strikes! Score: ${msg.scorecard?.current.runs ?? ""}/${
-                msg.scorecard?.current.wickets ?? ""
-              }`,
-            });
+          if (b.is_wicket && alertsEnabledRef.current) {
+            const title = `WICKET! ${b.batsman} (${b.wicket_type ?? "out"})`;
+            const body = `${b.bowler} strikes! Score: ${msg.scorecard?.current.runs ?? ""}/${
+              msg.scorecard?.current.wickets ?? ""
+            }`;
+            showToastRef.current(title, body, "wicket");
+            void sendNotifRef.current(title, body);
           }
         } else if (msg.type === "commentary" && typeof msg.seq === "number" && msg.commentary) {
           setBalls((prev) =>
@@ -629,6 +674,8 @@ export default function Home() {
           }
         } else if (msg.type === "innings_summary" && msg.innings && msg.highlights) {
           setInningsSummary({ innings: msg.innings, highlights: msg.highlights });
+        } else if (msg.type === "match_history" && msg.recentMatches) {
+          setRecentMatches(msg.recentMatches);
         } else if (msg.type === "chat_cleared") {
           setChatMessages([]);
           setUnreadChat(0);
@@ -691,6 +738,7 @@ export default function Home() {
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
       if (speechSafetyTimerRef.current) clearTimeout(speechSafetyTimerRef.current);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       wsRef.current?.close();
     };
   }, [loadInitialMatch, connectWs]);
@@ -901,28 +949,59 @@ export default function Home() {
   }
 
   async function toggleWicketAlerts() {
-    if (typeof Notification === "undefined") {
-      setError("Browser notifications are not supported in this browser.");
-      return;
-    }
     if (alertsEnabled) {
       setAlertsEnabled(false);
       localStorage.setItem("kb_wicket_alerts", "0");
+      showToast("Wicket alerts turned off", undefined, "info");
       return;
     }
-    const perm =
-      Notification.permission === "granted"
-        ? "granted"
-        : await Notification.requestPermission();
+
+    setAlertsEnabled(true);
+    localStorage.setItem("kb_wicket_alerts", "1");
+
+    if (typeof Notification === "undefined") {
+      showToast(
+        "In-app Wicket Alerts On",
+        "Browser push API is unavailable here — alerts will appear in-app.",
+        "info"
+      );
+      return;
+    }
+
+    let perm = Notification.permission;
+    if (perm === "default") {
+      try {
+        perm = await Notification.requestPermission();
+      } catch {
+        perm = "denied";
+      }
+    }
+
     if (perm === "granted") {
-      setAlertsEnabled(true);
-      localStorage.setItem("kb_wicket_alerts", "1");
+      showToast(
+        "Wicket Alerts On",
+        "You will get live push + in-app notifications when wickets fall.",
+        "info"
+      );
+      void sendBrowserNotification(
+        "Krikbuzz Wicket Alerts On",
+        "You will be notified live whenever a wicket falls!"
+      );
     } else {
-      setError("Notification permission denied.");
+      showToast(
+        "In-app Wicket Alerts On",
+        "Browser push is blocked — enable site Notifications in browser settings for OS popups.",
+        "warn"
+      );
     }
   }
 
   function handleVoiceAsk() {
+    if (listening && speechRecRef.current) {
+      speechRecRef.current.stop();
+      setListening(false);
+      return;
+    }
     const win = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionLike;
       webkitSpeechRecognition?: new () => SpeechRecognitionLike;
@@ -936,6 +1015,7 @@ export default function Home() {
       return;
     }
     const rec = new Rec();
+    speechRecRef.current = rec;
     rec.lang = "en-IN";
     rec.interimResults = false;
     setListening(true);
@@ -946,8 +1026,14 @@ export default function Home() {
         void handleAsk(transcript);
       }
     };
-    rec.onerror = () => setListening(false);
-    rec.onend = () => setListening(false);
+    rec.onerror = () => {
+      speechRecRef.current = null;
+      setListening(false);
+    };
+    rec.onend = () => {
+      speechRecRef.current = null;
+      setListening(false);
+    };
     rec.start();
   }
 
@@ -1035,7 +1121,41 @@ export default function Home() {
     scorecard?.innings?.[scorecardInningsIdx] ?? scorecard?.current ?? null;
 
   return (
-    <div className={`min-h-screen pb-20 lg:pb-6 transition-colors ${pageBg}`}>
+    <div className={`min-h-screen overflow-x-clip pb-20 lg:pb-6 transition-colors ${pageBg}`}>
+      {/* Toast Notification Banner */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`kb-slide-in fixed bottom-16 right-3 left-3 z-40 mx-auto flex max-w-sm items-start justify-between gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs shadow-lg backdrop-blur-md sm:left-auto sm:bottom-5 sm:right-5 ${
+            toast.tone === "wicket"
+              ? isDark
+                ? "border-red-500/50 bg-[#2a1216]/95 text-red-100"
+                : "border-red-300 bg-red-50/95 text-red-900"
+              : toast.tone === "warn"
+              ? isDark
+                ? "border-amber-500/40 bg-[#261c0c]/95 text-amber-100"
+                : "border-amber-300 bg-amber-50/95 text-amber-900"
+              : isDark
+              ? "border-[#10b981]/40 bg-[#131822]/95 text-slate-100"
+              : "border-[#10b981]/40 bg-white/95 text-[#0f172a]"
+          }`}
+        >
+          <div className="min-w-0 flex-1">
+            <div className="font-bold">{toast.title}</div>
+            {toast.body && <div className="mt-0.5 opacity-85">{toast.body}</div>}
+          </div>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            aria-label="Dismiss alert"
+            className="shrink-0 font-bold opacity-70 hover:opacity-100"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
       {/* Header */}
       <header
         className={`sticky top-0 z-30 border-b transition-colors ${
@@ -1044,16 +1164,16 @@ export default function Home() {
             : "border-[#e2e8f0] bg-white text-[#0f172a]"
         }`}
       >
-        <div className="relative mx-auto flex h-14 w-full max-w-6xl items-center justify-between px-3 sm:px-6 lg:px-8">
-          <div className="flex items-center gap-2">
-            <div className="flex h-10 w-32 items-center overflow-hidden">
+        <div className="relative mx-auto flex h-14 w-full max-w-6xl items-center justify-between gap-2 px-3 sm:px-6 lg:px-8">
+          <div className="flex min-w-0 items-center gap-2">
+            <div className="flex h-10 w-24 shrink-0 items-center overflow-hidden sm:w-32">
               <Image
                 src="/logo.svg"
                 alt="Krikbuzz"
                 width={128}
                 height={40}
                 priority
-                className={`-ml-4 h-10 w-auto origin-left scale-[1.85] object-contain ${
+                className={`-ml-3 sm:-ml-4 h-10 w-auto origin-left scale-[1.55] sm:scale-[1.85] object-contain ${
                   isDark ? "invert" : ""
                 }`}
               />
@@ -1063,7 +1183,7 @@ export default function Home() {
                 type="button"
                 onClick={connectWs}
                 title="Click to reconnect live stream"
-                className={`inline-flex items-center rounded-md px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
+                className={`hidden sm:inline-flex shrink-0 items-center rounded-md px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
                   wsStatus === "offline"
                     ? isDark
                       ? "bg-white/10 text-slate-300"
@@ -2235,6 +2355,7 @@ export default function Home() {
               })()}
             </section>
             )}
+            <RecentMatchesCard recentMatches={recentMatches} isDark={isDark} />
           </div>
 
           {/* Right Column (5/12): Predict / Chat / Ask AI */}
@@ -2703,7 +2824,7 @@ export default function Home() {
                     e.preventDefault();
                     void handleAsk();
                   }}
-                  className="flex gap-2"
+                  className="flex items-center gap-2"
                 >
                   <label htmlFor="ask-input" className="sr-only">
                     Ask a question about the match
@@ -2711,29 +2832,29 @@ export default function Home() {
                   <input
                     id="ask-input"
                     type="text"
-                    placeholder="Ask a question about the match..."
+                    placeholder="Ask a question..."
                     value={askInput}
                     onChange={(e) => setAskInput(e.target.value)}
                     maxLength={300}
-                    className={`min-h-[44px] flex-1 px-3 py-2 text-sm ${inputCls}`}
+                    className={`min-h-[44px] min-w-0 flex-1 px-3 py-2 text-sm ${inputCls}`}
                   />
                   <button
                     type="button"
                     onClick={handleVoiceAsk}
-                    title="Voice Ask"
-                    aria-label="Voice Ask"
-                    className={`min-h-[44px] rounded-md border px-3 text-xs font-bold transition ${
+                    title={listening ? "Stop listening" : "Voice Ask"}
+                    aria-label={listening ? "Stop listening" : "Voice Ask"}
+                    className={`inline-flex h-[44px] w-11 shrink-0 items-center justify-center rounded-md border transition ${
                       listening
-                        ? "border-[#dc2626] bg-[#dc2626]/10 text-[#ef4444]"
+                        ? "animate-pulse border-[#dc2626] bg-[#dc2626]/15 text-[#ef4444]"
                         : `${borderCol} ${mutedText} hover:border-[#2563eb]`
                     }`}
                   >
-                    {listening ? "Listening..." : "Mic"}
+                    {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
                   </button>
                   <button
                     type="submit"
                     disabled={askLoading}
-                    className="min-h-[44px] rounded-md bg-[#2563eb] px-4 py-2 text-xs font-bold text-white hover:bg-[#1d4ed8] disabled:opacity-50"
+                    className="min-h-[44px] shrink-0 rounded-md bg-[#2563eb] px-3.5 sm:px-4 py-2 text-xs font-bold text-white hover:bg-[#1d4ed8] disabled:opacity-50"
                   >
                     {askLoading ? "..." : "Ask"}
                   </button>

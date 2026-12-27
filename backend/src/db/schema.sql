@@ -81,3 +81,29 @@ CREATE TABLE IF NOT EXISTS innings_summaries (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (match_id, cycle, innings)
 );
+
+CREATE TABLE IF NOT EXISTS match_history (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  match_id TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+  cycle INT NOT NULL,
+  title TEXT NOT NULL,
+  team_a TEXT NOT NULL,
+  team_b TEXT NOT NULL,
+  inn1_runs INT NOT NULL,
+  inn1_wickets INT NOT NULL,
+  inn1_overs TEXT NOT NULL,
+  inn2_runs INT NOT NULL,
+  inn2_wickets INT NOT NULL,
+  inn2_overs TEXT NOT NULL,
+  result_text TEXT NOT NULL,
+  top_batter TEXT,
+  top_bowler TEXT,
+  scorecard_json JSONB,
+  completed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (match_id, cycle)
+);
+
+ALTER TABLE match_history ADD COLUMN IF NOT EXISTS scorecard_json JSONB;
+
+CREATE INDEX IF NOT EXISTS idx_match_history_completed
+  ON match_history (match_id, cycle DESC);

@@ -130,15 +130,15 @@ export async function simulateNextBall(
       match.current_innings = 1;
       match.status = "live";
 
-      // Prune very old demo cycles (>2 cycles behind) to keep storage bounded on long runs
-      if (cycle > 3) {
+      // Prune very old demo cycles (>5 cycles behind) to keep storage bounded on long runs
+      if (cycle > 6) {
         await client.query(`DELETE FROM balls WHERE match_id = $1 AND cycle < $2`, [
           matchId,
-          cycle - 2,
+          cycle - 5,
         ]);
         await client.query(`DELETE FROM innings_summaries WHERE match_id = $1 AND cycle < $2`, [
           matchId,
-          cycle - 2,
+          cycle - 5,
         ]);
       }
     }

@@ -52,8 +52,21 @@ matchesRouter.get("/matches", async (_req, res) => {
           `SELECT innings, highlights FROM innings_summaries WHERE match_id = $1 AND cycle = $2 ORDER BY innings ASC`,
           [m.id, m.cycle]
         );
+        const historyRes = await pool.query(
+          `SELECT id, match_id, cycle, title, team_a, team_b,
+                  inn1_runs, inn1_wickets, inn1_overs,
+                  inn2_runs, inn2_wickets, inn2_overs,
+                  result_text, top_batter, top_bowler, completed_at
+           FROM match_history WHERE match_id = $1 ORDER BY cycle DESC LIMIT 10`,
+          [m.id]
+        );
         const scorecard = computeMatchScorecard(ballsRes.rows, m.current_innings);
-        return { ...m, scorecard, summaries: summariesRes.rows };
+        return {
+          ...m,
+          scorecard,
+          summaries: summariesRes.rows,
+          recentMatches: historyRes.rows,
+        };
       })
     );
 
@@ -123,6 +136,102 @@ matchesRouter.get("/matches/:id/balls", async (req, res) => {
     res.json({ balls: ballsRes.rows });
   } catch (err) {
     console.error("[matches] balls error:", err);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+matchesRouter.get("/matches/:id/history", async (req, res) => {
+  try {
+    const id = String(req.params.id);
+    if (!MATCH_ID_RE.test(id)) {
+      res.status(400).json({ error: "Invalid match ID" });
+      return;
+    }
+    const histRes = await pool.query(
+      `SELECT id, match_id, cycle, title, team_a, team_b,
+              inn1_runs, inn1_wickets, inn1_overs,
+              inn2_runs, inn2_wickets, inn2_overs,
+              result_text, top_batter, top_bowler, completed_at
+       FROM match_history WHERE match_id = $1 ORDER BY cycle DESC LIMIT 10`,
+      [id]
+    );
+    res.json({ recentMatches: histRes.rows });
+  } catch (err) {
+    console.error("[matches] history error:", err);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+matchesRouter.get("/matches/:id/history/:cycle", async (req, res) => {
+  try {
+    const id = String(req.params.id);
+    const cycle = Number(req.params.cycle);
+    if (!MATCH_ID_RE.test(id)) {
+      res.status(400).json({ error: "Invalid match ID" });
+      return;
+    }
+    if (!Number.isInteger(cycle) || cycle < 1) {
+      res.status(400).json({ error: "Invalid cycle number" });
+      return;
+    }
+
+    const histRes = await pool.query<{
+      id: string;
+      match_id: string;
+      cycle: number;
+      title: string;
+      team_a: string;
+      team_b: string;
+      inn1_runs: number;
+      inn1_wickets: number;
+      inn1_overs: string;
+      inn2_runs: number;
+      inn2_wickets: number;
+      inn2_overs: string;
+      result_text: string;
+      top_batter: string | null;
+      top_bowler: string | null;
+      scorecard_json: unknown;
+      completed_at: string;
+    }>(
+      `SELECT id, match_id, cycle, title, team_a, team_b,
+              inn1_runs, inn1_wickets, inn1_overs,
+              inn2_runs, inn2_wickets, inn2_overs,
+              result_text, top_batter, top_bowler, scorecard_json, completed_at
+       FROM match_history WHERE match_id = $1 AND cycle = $2`,
+      [id, cycle]
+    );
+    const row = histRes.rows[0];
+    if (!row) {
+      res.status(404).json({ error: "Archived match not found" });
+      return;
+    }
+
+    const [ballsRes, summariesRes] = await Promise.all([
+      pool.query<BallRecord>(
+        `SELECT * FROM balls WHERE match_id = $1 AND cycle = $2 ORDER BY seq ASC`,
+        [id, cycle]
+      ),
+      pool.query(
+        `SELECT innings, highlights FROM innings_summaries WHERE match_id = $1 AND cycle = $2 ORDER BY innings ASC`,
+        [id, cycle]
+      ),
+    ]);
+
+    const scorecard =
+      row.scorecard_json ?? computeMatchScorecard(ballsRes.rows, 2);
+
+    const { scorecard_json: _ignored, ...matchMeta } = row;
+    void _ignored;
+
+    res.json({
+      match: matchMeta,
+      scorecard,
+      summaries: summariesRes.rows,
+      balls: ballsRes.rows,
+    });
+  } catch (err) {
+    console.error("[matches] history detail error:", err);
     res.status(500).json({ error: "Internal server error" });
   }
 });

@@ -275,18 +275,20 @@ test("M2 & M3: REST balls?since, admin input validation, WS reconnect replay ord
   });
   assert.equal(ctrlRes.status, 200);
 
-  // Ensure at least 3 balls exist for replay testing
-  for (let i = 0; i < 3; i++) {
+  // Ensure at least 3 balls exist in the active cycle for replay testing
+  let balls: Array<{ seq: number }> = [];
+  for (let attempt = 0; attempt < 6; attempt++) {
     const r = await fetch(`${baseUrl}/api/matches/demo/simulate`, {
       method: "POST",
       headers: { authorization: `Bearer ${adminToken}` },
     });
     assert.equal(r.status, 201);
-  }
 
-  const ballsRes = await fetch(`${baseUrl}/api/matches/demo/balls?since=0`);
-  assert.equal(ballsRes.status, 200);
-  const { balls } = (await ballsRes.json()) as { balls: Array<{ seq: number }> };
+    const ballsRes = await fetch(`${baseUrl}/api/matches/demo/balls?since=0`);
+    assert.equal(ballsRes.status, 200);
+    balls = ((await ballsRes.json()) as { balls: Array<{ seq: number }> }).balls;
+    if (attempt >= 2 && balls.length >= 3) break;
+  }
   assert.ok(balls.length >= 3);
   const latestSeq = balls[balls.length - 1]!.seq;
   const replayFromSeq = Math.max(0, latestSeq - 2);

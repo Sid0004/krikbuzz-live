@@ -2,6 +2,7 @@ import type {
   BallRecord,
   ChatMessage,
   LeaderboardEntry,
+  MatchHistoryDetail,
   MatchSummary,
   PredictionBucket,
   PredictionRecord,
@@ -196,4 +197,11 @@ export function askMatch(
     method: "POST",
     body: JSON.stringify({ question }),
   });
+}
+
+export function fetchMatchHistoryDetail(
+  matchId: string,
+  cycle: number
+): Promise<MatchHistoryDetail> {
+  return request(`/api/matches/${encodeURIComponent(matchId)}/history/${cycle}`);
 }

@@ -67,6 +67,32 @@ export interface MatchScorecard {
   recentBalls: BallRecord[];
 }
 
+export interface MatchHistoryItem {
+  id: string;
+  match_id: string;
+  cycle: number;
+  title: string;
+  team_a: string;
+  team_b: string;
+  inn1_runs: number;
+  inn1_wickets: number;
+  inn1_overs: string;
+  inn2_runs: number;
+  inn2_wickets: number;
+  inn2_overs: string;
+  result_text: string;
+  top_batter: string | null;
+  top_bowler: string | null;
+  completed_at: string;
+}
+
+export interface MatchHistoryDetail {
+  match: MatchHistoryItem;
+  scorecard: MatchScorecard;
+  summaries: InningsSummaryItem[];
+  balls: BallRecord[];
+}
+
 export interface MatchSummary {
   id: string;
   title: string;
@@ -79,6 +105,7 @@ export interface MatchSummary {
   cycle: number;
   scorecard: MatchScorecard;
   summaries?: InningsSummaryItem[];
+  recentMatches?: MatchHistoryItem[];
 }
 
 export type PredictionBucket = "0-5" | "6-10" | "11+";
