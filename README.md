@@ -4,8 +4,17 @@ A real-time, mobile-first cricket match centre featuring sub-second WebSocket fa
 
 - **Live Web App (Vercel)**: https://krikbuzz-live-nu-nine.vercel.app
 - **Live API & Health Check (Railway)**: https://krikbuzz-live-production-7f7743f0.up.railway.app/api/health
-- **Architecture & Walkthrough Diagrams**: See [ARCHITECTURE.md](ARCHITECTURE.md) for Mermaid diagrams, full M1–M7 / G1–G2 / Bonus audit, and 100k-fan scaling notes.
+- **Architecture & Walkthrough Diagrams**: See [ARCHITECTURE.md](ARCHITECTURE.md) for Mermaid diagrams, data model ERD, trade-offs, full M1–M7 / G1–G2 / Bonus audit, and 100k-fan scaling notes.
 - **CI Pipeline**: `.github/workflows/ci.yml` runs backend build + Postgres/Redis contract tests and frontend lint/typecheck/build on every push.
+
+## Test Logins
+
+| Environment | Role | Email | Password | Notes |
+| --- | --- | --- | --- | --- |
+| **Live Production** | `admin` | `admin@krikbuzz.live` | `KrikAdmin2026!` | Controls `/simulate`, `/simulator`, and chat clear |
+| **Live Production** | `fan` | *(Sign up on site)* | *(Your choice, >= 6 chars)* | Public signup forces `fan` role |
+| **Local Dev / Tests** | `admin` | `admin@krikbuzz.live` | `admin123` | Auto-seeded when `NODE_ENV !== "production"` |
+| **Local Dev / Tests** | `fan` | `fan@krikbuzz.live` | `fan123` | Auto-seeded when `NODE_ENV !== "production"` |
 
 ---
 
